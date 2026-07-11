@@ -23,10 +23,24 @@ CACHE_PATH = Path.home() / ".cache" / "earthwall" / "clouds-alpha.png"
 CACHE_MAX_AGE = 3 * 60 * 60  # the source updates every 3 hours, matches that
 
 
-def get_cloud_layer(timeout: float = 6.0) -> Image.Image | None:
+def cloud_data_age_seconds() -> float | None:
+    """Age of the cached cloud layer in seconds (time since it was last
+    downloaded), or None if nothing has been fetched yet. Used by the GUI
+    to show how current the cloud overlay is."""
+    try:
+        if CACHE_PATH.exists():
+            return max(0.0, time.time() - CACHE_PATH.stat().st_mtime)
+    except OSError:
+        pass
+    return None
+
+
+def get_cloud_layer(timeout: float = 6.0, force: bool = False) -> Image.Image | None:
     """Return an RGBA cloud layer image (white clouds, transparent elsewhere),
-    or None if it couldn't be fetched and there's no usable cache."""
-    if CACHE_PATH.exists():
+    or None if it couldn't be fetched and there's no usable cache. `force`
+    skips the still-fresh cache and re-downloads (the GUI's "download
+    clouds now" button)."""
+    if CACHE_PATH.exists() and not force:
         age = time.time() - CACHE_PATH.stat().st_mtime
         if age < CACHE_MAX_AGE:
             try:

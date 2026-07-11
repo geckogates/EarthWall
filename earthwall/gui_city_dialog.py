@@ -39,7 +39,7 @@ class CityDialog(QDialog):
 
         self.search_box = QLineEdit()
         self.search_box.setPlaceholderText("Type a city name…")
-        completer_names = sorted({c[0] for c in CITY_DATABASE})
+        completer_names = sorted({f"{c[0]}, {c[1]}" for c in CITY_DATABASE})
         completer = QCompleter(completer_names)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         completer.activated.connect(self._on_pick_from_search)
@@ -103,9 +103,13 @@ class CityDialog(QDialog):
             self._update_color_preview()
 
     def _on_pick_from_search(self, text: str) -> None:
-        matches = [c for c in CITY_DATABASE if c[0] == text]
+        # Completer entries look like "Tokyo, Japan"; match name+country
+        # first, then bare name, then fall back to a fuzzy search.
+        matches = [c for c in CITY_DATABASE if f"{c[0]}, {c[1]}" == text]
         if not matches:
-            matches = search_cities(text, limit=1)
+            matches = [c for c in CITY_DATABASE if c[0] == text]
+        if not matches:
+            matches = search_cities(text.split(",")[0], limit=1)
         if not matches:
             return
         name, country, lat, lon, tz = matches[0]

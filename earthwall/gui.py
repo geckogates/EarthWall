@@ -43,7 +43,10 @@ def main() -> None:
     open_action.triggered.connect(lambda: (window.show(), window.raise_(), window.activateWindow()))
 
     update_action = menu.addAction("Update Now")
-    update_action.triggered.connect(window.trigger_update)
+    # Lambda on purpose: triggered(bool) would pass checked=False into
+    # trigger_update's apply_wallpaper parameter and skip setting the
+    # wallpaper (same trap as the Update Now button).
+    update_action.triggered.connect(lambda: window.trigger_update())
 
     pause_action = menu.addAction("Pause Auto-Update")
     pause_action.setCheckable(True)
