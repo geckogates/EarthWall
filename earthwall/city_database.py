@@ -1,14 +1,16 @@
 """
-A searchable list of ~3,000 major world cities (population 200,000+) for
+A searchable list of ~14,000 world cities (population 50,000+, plus every
+national and first-order admin-division capital regardless of size) for
 the GUI's "add city" picker, so users can search by name instead of
 hunting down coordinates and IANA timezone names themselves. Not
 exhaustive - if someone's city isn't listed, the GUI also supports fully
 manual entry (name/lat/lon/timezone).
 
 The data lives in assets/city_database.json, generated from the GeoNames
-cities15000 dataset (https://www.geonames.org/, CC BY 4.0): ASCII city
-name, country name, coordinates, and IANA timezone, ordered by
-population descending so searches surface the biggest match first.
+cities5000 dataset (https://www.geonames.org/, CC BY 4.0) by
+tools/gen_city_database.py: ASCII city name, country name, coordinates,
+and IANA timezone, ordered by population descending so searches surface
+the biggest match first.
 
 Format of each entry: (name, country, lat, lon, tz)
 """

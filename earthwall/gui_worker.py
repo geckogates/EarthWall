@@ -21,7 +21,7 @@ from PySide6.QtCore import QThread, Signal
 from . import clouds as clouds_module
 from . import monitors as monitors_module
 from . import weather as weather_module
-from .render import render_image
+from .render import draw_moon_overlay, render_image
 from .wallpaper import set_wallpaper
 
 # Keys a monitor-specific view may override; everything else (map set,
@@ -29,7 +29,7 @@ from .wallpaper import set_wallpaper
 VIEW_KEYS = ("projection", "center_mode", "center_lon", "center_lat",
              "center_lat_mode", "center_straight_equator",
              "view_zoom", "view_fill", "view_fill_poles",
-             "rotation_speed_deg_per_min")
+             "rotation_speed_deg_per_min", "globe_view_distance_km")
 
 
 def _uses_storm_mode(settings: dict) -> bool:
@@ -53,6 +53,7 @@ def _view_kwargs(view: dict) -> dict:
         fill_screen=view.get("view_fill", False),
         fill_poles=view.get("view_fill_poles", True),
         rotation_speed_deg_per_min=view.get("rotation_speed_deg_per_min", 1.0),
+        globe_view_distance_km=view.get("globe_view_distance_km", 0.0),
     )
 
 
@@ -91,7 +92,8 @@ class RenderWorker(QThread):
     finished_err = Signal(str)  # emits an error message on failure
 
     def __init__(self, settings: dict, cities: list[dict], output_path: str,
-                 width: int, height: int, apply_wallpaper: bool = True):
+                 width: int, height: int, apply_wallpaper: bool = True,
+                 paced: bool = False):
         super().__init__()
         self.settings = settings
         self.cities = cities
@@ -99,13 +101,15 @@ class RenderWorker(QThread):
         self.width = width
         self.height = height
         self.apply_wallpaper = apply_wallpaper
+        self.paced = paced
 
     # ------------------------------------------------------------ helpers
     def _shared_kwargs(self, when: datetime) -> dict:
         s = self.settings
         cloud_layer = None
         if s.get("live_clouds"):
-            cloud_layer = clouds_module.get_cloud_layer()
+            cloud_layer = clouds_module.get_cloud_layer(
+                max_age=s.get("cloud_refresh_minutes", 180) * 60)
 
         # Storm-follow mode needs positions even when the marker layer is
         # off (the storm being followed still gets its marker drawn - you
@@ -143,7 +147,52 @@ class RenderWorker(QThread):
             show_moon_marker=s.get("show_moon_marker", False),
             hurricanes=hurricanes,
             earthquakes=earthquakes,
+            shadow_brightness=s.get("shadow_brightness", 0.12),
+            marker_time_format=s.get("marker_time_format", "24h"),
+            marker_show_name=s.get("marker_show_name", True),
+            marker_show_time=s.get("marker_show_time", True),
+            resize_filter=s.get("resize_filter", "lanczos"),
+            warp_sampling=s.get("warp_sampling", "bilinear"),
+            pace=self._make_pacer(),
         )
+
+    # A single "globe"/projection render_image call hits ~11 pace()
+    # checkpoints (3 pipeline stages + 8 warp bands) - see render.py.
+    _CHECKPOINTS_PER_RENDER = 11
+
+    def _expected_sub_renders(self) -> int:
+        """How many ~11-checkpoint render_image calls this render will
+        actually make: normally 1, but "Globe: Day & Night (Antipode)"
+        composes two full renders, and per-monitor mode makes one per
+        monitor (any of which could itself be Antipode) - so the pacer
+        below can size its per-checkpoint delay to the real amount of
+        work instead of assuming a single render, which would otherwise
+        make a paced Antipode/per-monitor render take proportionally
+        longer than the spread setting says."""
+        def per_view(projection: str) -> int:
+            return 2 if projection == "globe_antipode" else 1
+
+        if self.settings.get("multi_monitor_mode") == "per_monitor":
+            mons = monitors_module.enumerate_monitors()
+            if not mons:
+                return per_view(self.settings.get("projection", "equirectangular"))
+            return sum(per_view(self._monitor_view(i).get("projection"))
+                      for i in range(len(mons)))
+        return per_view(self.settings.get("projection", "equirectangular"))
+
+    def _make_pacer(self):
+        """A callable slept at render checkpoints, spreading a paced
+        (auto-update) render over roughly `paced_render_seconds` so its
+        CPU load stays in short bursts instead of one solid spike."""
+        if not self.paced:
+            return None
+        total = float(self.settings.get("paced_render_seconds", 0))
+        if total <= 0:
+            return None
+        import time as _time
+        checkpoints = self._expected_sub_renders() * self._CHECKPOINTS_PER_RENDER
+        delay = total / checkpoints
+        return lambda: _time.sleep(delay)
 
     def _monitor_view(self, index: int) -> dict:
         """Global view settings merged with this monitor's overrides."""
@@ -171,9 +220,17 @@ class RenderWorker(QThread):
         scale = min(rw / vw, rh / vh)
         canvas = Image.new("RGB", (max(1, round(vw * scale)),
                                    max(1, round(vh * scale))))
+        # The moon-phase icon is a corner-of-the-whole-screen decoration,
+        # not a per-monitor marker - suppress it in every tile and draw it
+        # once on the assembled virtual-desktop canvas below, so "top
+        # right" means the top right of the whole span, not of whichever
+        # monitor happens to render last.
+        show_moon = shared.get("show_moon")
+        moon_position = shared.get("moon_position")
+        tile_shared = dict(shared, show_moon=False)
         for i, mon in enumerate(mons):
             view = self._monitor_view(i)
-            kwargs = {**shared, **_view_kwargs(view)}
+            kwargs = {**tile_shared, **_view_kwargs(view)}
             if kwargs.get("center_mode") == "storm":
                 kwargs["hurricanes"] = kwargs["hurricanes"] or self._storm_positions
             w = max(1, round(mon["width"] * scale))
@@ -181,6 +238,8 @@ class RenderWorker(QThread):
             tile = render_image(w, h, self.cities, **kwargs)
             canvas.paste(tile, (round((mon["x"] - vx) * scale),
                                 round((mon["y"] - vy) * scale)))
+        if show_moon:
+            canvas = draw_moon_overlay(canvas, shared["when"], moon_position)
         return canvas
 
     # ---------------------------------------------------------------- run
@@ -210,18 +269,24 @@ class RenderWorker(QThread):
                 final = render_image(rw, rh, self.cities, **kwargs)
 
             if ss > 1.0:
+                from .render import RESIZE_FILTERS
+                resample = RESIZE_FILTERS.get(
+                    self.settings.get("downscale_filter", "lanczos"),
+                    Image.LANCZOS)
                 final = final.resize((max(1, round(final.width / ss)),
                                       max(1, round(final.height / ss))),
-                                     Image.LANCZOS)
+                                     resample)
 
-            output_path = Path(self.output_path)
+            fmt = self.settings.get("output_format", "png")
+            suffix = {"png": ".png", "jpeg": ".jpg", "bmp": ".bmp"}.get(fmt, ".png")
+            output_path = Path(self.output_path).with_suffix(suffix)
             output_path.parent.mkdir(parents=True, exist_ok=True)
             final.save(output_path, quality=95)
 
             if self.apply_wallpaper:
                 span = mode in ("span", "per_monitor")
-                set_wallpaper(self.output_path, span=span)
+                set_wallpaper(str(output_path), span=span)
 
-            self.finished_ok.emit(self.output_path)
+            self.finished_ok.emit(str(output_path))
         except Exception as e:  # noqa: BLE001 - surface any failure to the GUI
             self.finished_err.emit(str(e))

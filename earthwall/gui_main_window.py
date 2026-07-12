@@ -17,11 +17,14 @@ from . import autostart, maps as maps_module, settings as settings_module
 from . import clouds as clouds_module
 from . import map_downloader
 from . import monitors as monitors_module
+from . import planets as planets_module
 from . import projections as projections_module
 from .gui_city_dialog import CityDialog
 from .gui_map_dialog import ImportMapDialog
+from .gui_benchmark import AdvancedGraphicsDialog
 from .gui_map_pick import MapPickWidget
 from .gui_monitor_layout import MonitorLayoutWidget
+from .gui_power import DisplayPowerWatcher
 from .gui_tooltips import FriendlyToolTips
 from .gui_worker import (CloudFetchWorker, MapDownloadWorker, RenderWorker,
                          VIEW_KEYS)
@@ -52,8 +55,15 @@ CENTER_MODES = [("Fixed point (pick on the map below)", "fixed"),
                 ("Sublunar antipode", "antilunar"),
                 ("Strongest storm (hurricane tracker)", "storm"),
                 ("Rotating (drift over time)", "rotating")]
+CENTER_MODES += [(f"View from {planets_module.DISPLAY_NAMES[b]} "
+                   f"(auto distance, Globe view)", f"view_{b}")
+                 for b in planets_module.BODIES]
 
-_SUN_MOON_MODES = ("subsolar", "antisolar", "sublunar", "antilunar", "storm")
+_SUN_MOON_MODES = ("subsolar", "antisolar", "sublunar", "antilunar", "storm",
+                   *(f"view_{b}" for b in planets_module.BODIES))
+_VIEWPOINT_MODES = tuple(f"view_{b}" for b in planets_module.BODIES)
+
+GLOBE_DISTANCE_PRESETS = projections_module.GLOBE_DISTANCE_PRESETS
 
 
 def _scrollable(inner: QWidget) -> QScrollArea:
@@ -93,6 +103,18 @@ class MainWindow(QMainWindow):
         self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self._on_timer_tick)
 
+        # While auto-updates are blocked (fullscreen game, monitor off) a
+        # due update is remembered and this poll - plus the display power
+        # notification - resumes it within seconds of the block clearing.
+        self._update_pending = False
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setInterval(5000)
+        self._resume_timer.timeout.connect(self._try_resume)
+
+        self._power_watcher = DisplayPowerWatcher(self)
+        self._power_watcher.display_changed.connect(self._on_display_power)
+        self._power_watcher.register(int(self.winId()))
+
         self._preview_debounce = QTimer(self)
         self._preview_debounce.setSingleShot(True)
         self._preview_debounce.timeout.connect(self.trigger_preview_update)
@@ -102,6 +124,16 @@ class MainWindow(QMainWindow):
         self._apply_debounce = QTimer(self)
         self._apply_debounce.setSingleShot(True)
         self._apply_debounce.timeout.connect(self.trigger_update)
+
+        # Advanced Graphics duplicates several settings live; reloading
+        # every widget from `self.settings` (map thumbnail included, which
+        # re-decodes the full source image) on every single change would
+        # make a dragged slider there stutter, so that part is debounced
+        # separately from the (cheap) save+render below.
+        self._advanced_graphics_ui_debounce = QTimer(self)
+        self._advanced_graphics_ui_debounce.setSingleShot(True)
+        self._advanced_graphics_ui_debounce.timeout.connect(
+            self._refresh_ui_from_settings)
 
         # Keeps the "cloud data age" label current while the window is up.
         self._age_timer = QTimer(self)
@@ -241,24 +273,6 @@ class MainWindow(QMainWindow):
         res_form.addRow("Custom size:", res_row)
         layout.addWidget(res_box)
 
-        quality_box = QGroupBox("Render quality")
-        quality_form = QFormLayout(quality_box)
-        self.supersampling_combo = QComboBox()
-        for label, factor in [("Off (fastest)", 1.0),
-                               ("1.5x supersampling", 1.5),
-                               ("2x supersampling (recommended)", 2.0),
-                               ("3x supersampling (slow)", 3.0)]:
-            self.supersampling_combo.addItem(label, userData=factor)
-        self.supersampling_combo.setToolTip(
-            "Anti-aliasing: the wallpaper is rendered this many times "
-            "larger and scaled back down, which smooths jagged edges - "
-            "the globe's rim, projection outlines, city markers. Higher "
-            "values look cleaner but take proportionally longer to "
-            "render. Previews always render fast at 1x.")
-        self.supersampling_combo.currentIndexChanged.connect(self._on_settings_changed)
-        quality_form.addRow("Anti-aliasing:", self.supersampling_combo)
-        layout.addWidget(quality_box)
-
         perf_box = QGroupBox("Performance")
         perf_form = QFormLayout(perf_box)
         self.priority_combo = QComboBox()
@@ -282,10 +296,65 @@ class MainWindow(QMainWindow):
             "the app closes; Update Now always renders.")
         self.fullscreen_pause_check.toggled.connect(self._on_settings_changed)
         perf_form.addRow(self.fullscreen_pause_check)
+
+        self.display_off_pause_check = QCheckBox(
+            "Skip automatic updates while the monitor is off, resume on wake")
+        self.display_off_pause_check.setToolTip(
+            "While the display sleeps there's nothing to show, so "
+            "scheduled renders wait. The moment the monitor comes back on "
+            "(a power notification, checked within a couple of seconds) "
+            "the waiting update runs immediately so the wallpaper is "
+            "current again.")
+        self.display_off_pause_check.toggled.connect(self._on_settings_changed)
+        perf_form.addRow(self.display_off_pause_check)
+
+        self.paced_combo = QComboBox()
+        for label, secs in [("Off - render at full speed", 0),
+                             ("Spread over ~15 seconds", 15),
+                             ("Spread over ~30 seconds", 30),
+                             ("Spread over ~1 minute", 60),
+                             ("Spread over ~2 minutes", 120)]:
+            self.paced_combo.addItem(label, userData=secs)
+        self.paced_combo.setToolTip(
+            "Automatic updates can render the image in small slices with "
+            "pauses between them, spreading the CPU work thinly across "
+            "this much time instead of one solid burst - even gentler on "
+            "games than low priority alone. Manual updates and previews "
+            "always render at full speed.")
+        self.paced_combo.currentIndexChanged.connect(self._on_settings_changed)
+        perf_form.addRow("Paced auto-rendering:", self.paced_combo)
+
+        bench_row = QHBoxLayout()
+        bench_label = QLabel(
+            "Anti-aliasing, projection/map/zoom/effects benchmarking, and "
+            "per-step processing methods all live in one window:")
+        bench_label.setStyleSheet("color:#888;")
+        bench_label.setWordWrap(True)
+        bench_row.addWidget(bench_label, stretch=1)
+        bench_btn = QPushButton("Advanced Graphics…")
+        bench_btn.clicked.connect(self._on_open_advanced_graphics)
+        bench_row.addWidget(bench_btn)
+        perf_form.addRow(bench_row)
         layout.addWidget(perf_box)
 
         layout.addStretch()
         return w
+
+    def _refresh_ui_from_settings(self) -> None:
+        self._load_settings_into_ui()
+        self._refresh_map_list()
+
+    def _on_open_advanced_graphics(self) -> None:
+        def sync() -> None:
+            # The dialog already wrote straight into self.settings (it's
+            # the same live dict) - persist + render immediately (same as
+            # every other setting change in this window), but debounce the
+            # full widget refresh so dragging a slider in the dialog
+            # doesn't re-decode the map thumbnail on every tick.
+            settings_module.save_settings(self.settings)
+            self._schedule_render()
+            self._advanced_graphics_ui_debounce.start(200)
+        AdvancedGraphicsDialog(self, self.settings, self.cities, sync).exec()
 
     def _build_view_tab(self) -> QWidget:
         w = QWidget()
@@ -351,6 +420,29 @@ class MainWindow(QMainWindow):
         self.fill_poles_check.toggled.connect(self._on_settings_changed)
         poles_row.addWidget(self.fill_poles_check)
         proj_layout.addLayout(poles_row)
+
+        dist_row = QHBoxLayout()
+        dist_row.addWidget(QLabel("Globe view distance:"))
+        self.globe_distance_combo = QComboBox()
+        for label, km in GLOBE_DISTANCE_PRESETS:
+            self.globe_distance_combo.addItem(label, userData=km)
+        self.globe_distance_combo.setToolTip(
+            "Globe only. Orthographic is the classic view from infinitely "
+            "far away. A real viewing distance shows less of the sphere "
+            "the closer it is - low orbit is a tight zoomed-in cap; the "
+            "Moon is nearly a full hemisphere already; the Sun/Mars are "
+            "indistinguishable from orthographic (Earth's radius is "
+            "negligible at interplanetary range). Zoom 1.0 always fits the "
+            "screen the same regardless of distance.")
+        self.globe_distance_combo.currentIndexChanged.connect(self._on_globe_distance_changed)
+        dist_row.addWidget(self.globe_distance_combo, stretch=1)
+        self.globe_distance_spin = QDoubleSpinBox()
+        self.globe_distance_spin.setRange(1.0, 1_000_000_000.0)
+        self.globe_distance_spin.setDecimals(0)
+        self.globe_distance_spin.setSuffix(" km")
+        self.globe_distance_spin.valueChanged.connect(self._on_settings_changed)
+        dist_row.addWidget(self.globe_distance_spin)
+        proj_layout.addLayout(dist_row)
         layout.addWidget(proj_box)
 
         center_box = QGroupBox("View center")
@@ -375,6 +467,11 @@ class MainWindow(QMainWindow):
         self.rotation_speed_spin.valueChanged.connect(self._on_settings_changed)
         mode_row.addWidget(self.rotation_speed_spin)
         center_layout.addLayout(mode_row)
+
+        self.viewpoint_info_label = QLabel("")
+        self.viewpoint_info_label.setStyleSheet("color:#888;")
+        self.viewpoint_info_label.setWordWrap(True)
+        center_layout.addWidget(self.viewpoint_info_label)
 
         lat_mode_row = QHBoxLayout()
         lat_mode_row.addWidget(QLabel("Latitude follows:"))
@@ -560,6 +657,14 @@ class MainWindow(QMainWindow):
         self.night_light_slider.setRange(10, 100)  # 0.1x - 1.0x
         self.night_light_slider.valueChanged.connect(self._on_settings_changed)
         night_form.addRow("City light brightness:", self.night_light_slider)
+        self.shadow_slider = QSlider(Qt.Horizontal)
+        self.shadow_slider.setRange(0, 35)  # day-map floor 0.00 - 0.35
+        self.shadow_slider.setToolTip(
+            "How visible the Earth's surface stays inside its own shadow: "
+            "left = pitch-black night side (city lights only), right = "
+            "the shadowed land/ocean shows faintly, like a moonlit photo.")
+        self.shadow_slider.valueChanged.connect(self._on_settings_changed)
+        night_form.addRow("Shadow brightness:", self.shadow_slider)
         layout.addWidget(night_box)
 
         markers_box = QGroupBox("Sun marker")
@@ -628,6 +733,19 @@ class MainWindow(QMainWindow):
         self.cloud_opacity_slider.setRange(0, 100)
         self.cloud_opacity_slider.valueChanged.connect(self._on_settings_changed)
         clouds_form.addRow("Cloud opacity:", self.cloud_opacity_slider)
+        self.cloud_refresh_combo = QComboBox()
+        for label, minutes in [("Every 15 minutes", 15), ("Every 30 minutes", 30),
+                                ("Every hour", 60), ("Every 2 hours", 120),
+                                ("Every 3 hours (source rate)", 180),
+                                ("Every 6 hours", 360)]:
+            self.cloud_refresh_combo.addItem(label, userData=minutes)
+        self.cloud_refresh_combo.setToolTip(
+            "How old the cached cloud data may get before a render "
+            "re-downloads it. The source imagery itself refreshes about "
+            "every 3 hours, so shorter intervals mainly pick a fresh "
+            "update up sooner.")
+        self.cloud_refresh_combo.currentIndexChanged.connect(self._on_settings_changed)
+        clouds_form.addRow("Check for new clouds:", self.cloud_refresh_combo)
         age_row = QHBoxLayout()
         self.cloud_age_label = QLabel("Cloud data: not downloaded yet")
         self.cloud_age_label.setStyleSheet("color:#888;")
@@ -810,6 +928,27 @@ class MainWindow(QMainWindow):
         btn_row.addStretch()
         layout.addLayout(btn_row)
 
+        label_box = QGroupBox("Marker labels")
+        label_row = QHBoxLayout(label_box)
+        self.marker_name_check = QCheckBox("Show city name")
+        self.marker_name_check.toggled.connect(self._on_settings_changed)
+        label_row.addWidget(self.marker_name_check)
+        self.marker_time_check = QCheckBox("Show local time")
+        self.marker_time_check.toggled.connect(self._on_settings_changed)
+        label_row.addWidget(self.marker_time_check)
+        label_row.addSpacing(16)
+        label_row.addWidget(QLabel("Time format:"))
+        self.marker_format_combo = QComboBox()
+        for label, fmt in [("24-hour (14:30)", "24h"), ("AM/PM (2:30 PM)", "12h")]:
+            self.marker_format_combo.addItem(label, userData=fmt)
+        self.marker_format_combo.currentIndexChanged.connect(self._on_settings_changed)
+        label_row.addWidget(self.marker_format_combo)
+        label_row.addStretch()
+        hint = QLabel("Turn both off to show just the coloured dot.")
+        hint.setStyleSheet("color:#888;")
+        label_row.addWidget(hint)
+        layout.addWidget(label_box)
+
         return w
 
     # ------------------------------------------------------ settings <-> UI
@@ -865,6 +1004,9 @@ class MainWindow(QMainWindow):
             (self.monitor_mode_combo, "multi_monitor_mode", "off"),
             (self.lat_mode_combo, "center_lat_mode", "object"),
             (self.priority_combo, "render_priority", "low"),
+            (self.cloud_refresh_combo, "cloud_refresh_minutes", 180),
+            (self.marker_format_combo, "marker_time_format", "24h"),
+            (self.paced_combo, "paced_render_seconds", 0),
         ]:
             combo.blockSignals(True)
             idx = combo.findData(s.get(key, default))
@@ -884,6 +1026,9 @@ class MainWindow(QMainWindow):
             (self.hurricanes_check, s.get("show_hurricanes", False)),
             (self.quakes_check, s.get("show_earthquakes", False)),
             (self.fullscreen_pause_check, s.get("pause_when_fullscreen", True)),
+            (self.display_off_pause_check, s.get("pause_when_display_off", True)),
+            (self.marker_name_check, s.get("marker_show_name", True)),
+            (self.marker_time_check, s.get("marker_show_time", True)),
         ]:
             widget.blockSignals(True)
             widget.setChecked(value)
@@ -896,20 +1041,32 @@ class MainWindow(QMainWindow):
             (self.moon_glow_slider, "moon_glow_intensity", 0.0),
             (self.star_density_slider, "star_density", 1.0),
             (self.zoom_slider, "view_zoom", 1.0),
+            (self.shadow_slider, "shadow_brightness", 0.12),
         ]:
             slider.blockSignals(True)
             slider.setValue(int(s.get(key, default) * 100))
             slider.blockSignals(False)
         self._update_zoom_label()
 
+        dist_km = float(s.get("globe_view_distance_km", 0.0))
+        self.globe_distance_combo.blockSignals(True)
+        self.globe_distance_spin.blockSignals(True)
+        idx = self.globe_distance_combo.findData(dist_km)
+        if idx >= 0:
+            self.globe_distance_combo.setCurrentIndex(idx)
+            self.globe_distance_spin.setValue(dist_km)
+        else:
+            custom_idx = self.globe_distance_combo.findData("custom")
+            self.globe_distance_combo.setCurrentIndex(custom_idx)
+            self.globe_distance_spin.setValue(dist_km)
+        self.globe_distance_spin.setEnabled(
+            self.globe_distance_combo.currentData() == "custom")
+        self.globe_distance_combo.blockSignals(False)
+        self.globe_distance_spin.blockSignals(False)
+
         self.quake_mag_spin.blockSignals(True)
         self.quake_mag_spin.setValue(s.get("earthquake_min_mag", 4.5))
         self.quake_mag_spin.blockSignals(False)
-
-        self.supersampling_combo.blockSignals(True)
-        idx = self.supersampling_combo.findData(float(s.get("supersampling", 2.0)))
-        self.supersampling_combo.setCurrentIndex(max(0, idx))
-        self.supersampling_combo.blockSignals(False)
 
         self.rotation_speed_spin.blockSignals(True)
         self.rotation_speed_spin.setValue(s.get("rotation_speed_deg_per_min", 1.0))
@@ -952,6 +1109,10 @@ class MainWindow(QMainWindow):
         self.settings["center_mode"] = self.center_mode_combo.currentData()
         self.settings["view_fill"] = self.fill_check.isChecked()
         self.settings["view_fill_poles"] = self.fill_poles_check.isChecked()
+        dist = self.globe_distance_combo.currentData()
+        self.settings["globe_view_distance_km"] = (
+            float(self.globe_distance_spin.value()) if dist == "custom"
+            else float(dist))
         self.settings["multi_monitor_mode"] = self.monitor_mode_combo.currentData()
         self.settings["show_moon_phase"] = self.moon_check.isChecked()
         self.settings["moon_position"] = self.moon_pos_combo.currentData()
@@ -972,9 +1133,15 @@ class MainWindow(QMainWindow):
         self.settings["earthquake_min_mag"] = self.quake_mag_spin.value()
         self.settings["earthquake_period"] = self.quake_period_combo.currentData()
         self.settings["close_behavior"] = self.close_behavior_combo.currentData()
-        self.settings["supersampling"] = self.supersampling_combo.currentData()
         self.settings["render_priority"] = self.priority_combo.currentData()
         self.settings["pause_when_fullscreen"] = self.fullscreen_pause_check.isChecked()
+        self.settings["pause_when_display_off"] = self.display_off_pause_check.isChecked()
+        self.settings["paced_render_seconds"] = self.paced_combo.currentData()
+        self.settings["cloud_refresh_minutes"] = self.cloud_refresh_combo.currentData()
+        self.settings["shadow_brightness"] = self.shadow_slider.value() / 100
+        self.settings["marker_time_format"] = self.marker_format_combo.currentData()
+        self.settings["marker_show_name"] = self.marker_name_check.isChecked()
+        self.settings["marker_show_time"] = self.marker_time_check.isChecked()
         settings_module.save_settings(self.settings)
         self._restart_timer()
         self._schedule_render()
@@ -1009,11 +1176,33 @@ class MainWindow(QMainWindow):
 
         self.fill_poles_check.setEnabled(self.fill_check.isChecked())
 
-        is_globe = self.projection_combo.currentData() in ("globe", "random")
+        is_globe = self.projection_combo.currentData() in (
+            "globe", "globe_antipode", "random")
         self.atmosphere_check.setEnabled(is_globe)
         atmosphere_on = is_globe and self.atmosphere_check.isChecked()
         for widget in (self.atmosphere_intensity_label, self.atmosphere_intensity_slider):
             widget.setEnabled(atmosphere_on)
+
+        is_auto_viewpoint = mode in _VIEWPOINT_MODES
+        self.globe_distance_combo.setEnabled(is_globe and not is_auto_viewpoint)
+        self.globe_distance_spin.setEnabled(
+            is_globe and not is_auto_viewpoint
+            and self.globe_distance_combo.currentData() == "custom")
+        if is_auto_viewpoint:
+            body = mode[len("view_"):]
+            lat, lon, dist_km = planets_module.viewpoint(body)
+            au = dist_km / planets_module.AU_KM
+            self.viewpoint_info_label.setText(
+                f"Tracking {planets_module.DISPLAY_NAMES[body]} live: "
+                f"sub-point {abs(lat):.1f}°{'N' if lat >= 0 else 'S'} "
+                f"{abs(lon):.1f}°{'E' if lon >= 0 else 'W'}, "
+                f"{dist_km:,.0f} km away ({au:.3f} AU)"
+                + (" - the globe view distance control is disabled while "
+                   "this tracks it automatically." if is_globe else
+                   " - switch to the Globe projection to see the "
+                   "auto-tracked view distance take effect."))
+        else:
+            self.viewpoint_info_label.setText("")
 
         multi = self.monitor_mode_combo.currentData()
         self.resolution_combo.setEnabled(multi == "off")
@@ -1055,6 +1244,11 @@ class MainWindow(QMainWindow):
 
     def _on_fill_toggled(self, *_args) -> None:
         self._update_dependent_controls()
+        self._on_settings_changed()
+
+    def _on_globe_distance_changed(self, *_args) -> None:
+        is_custom = self.globe_distance_combo.currentData() == "custom"
+        self.globe_distance_spin.setEnabled(is_custom)
         self._on_settings_changed()
 
     def _on_fetch_clouds_now(self) -> None:
@@ -1380,18 +1574,45 @@ class MainWindow(QMainWindow):
         self._schedule_render()
 
     # -------------------------------------------------------------- render
-    def _on_timer_tick(self) -> None:
-        """Scheduled auto-update - skipped while a game/video has a
-        monitor fullscreen so rendering never costs it frames. The next
-        interval tick tries again."""
+    def _blocked_reason(self) -> str | None:
+        """Why an automatic render shouldn't run right now, or None."""
+        if (self.settings.get("pause_when_display_off", True)
+                and not self._power_watcher.display_on):
+            return "display off"
         if (self.settings.get("pause_when_fullscreen", True)
                 and monitors_module.fullscreen_app_active()):
+            return "full-screen app running"
+        return None
+
+    def _on_timer_tick(self) -> None:
+        """Scheduled auto-update - deferred while a game has a monitor
+        fullscreen or the display is asleep, then resumed within seconds
+        of the block clearing (resume poll + display power event)."""
+        reason = self._blocked_reason()
+        if reason:
             from datetime import datetime
+            self._update_pending = True
+            self._resume_timer.start()
             self.status_label.setText(
-                f"Auto-update skipped at {datetime.now().strftime('%H:%M')} "
-                f"(full-screen app running)")
+                f"Auto-update waiting since "
+                f"{datetime.now().strftime('%H:%M')} ({reason})")
             return
-        self.trigger_update()
+        self.trigger_update(paced=True)
+
+    def _try_resume(self) -> None:
+        if not self._update_pending:
+            self._resume_timer.stop()
+            return
+        if self._blocked_reason() is None:
+            self._update_pending = False
+            self._resume_timer.stop()
+            self.trigger_update()
+
+    def _on_display_power(self, on: bool) -> None:
+        if on and self._update_pending:
+            # Give the desktop a moment to settle after wake, then catch
+            # up right away instead of waiting for the next poll.
+            QTimer.singleShot(1500, self._try_resume)
 
     def _render_thread_priority(self):
         from PySide6.QtCore import QThread
@@ -1413,10 +1634,12 @@ class MainWindow(QMainWindow):
                (self._preview_worker is not None and self._preview_worker.isRunning())
         self.progress.setVisible(busy)
 
-    def trigger_update(self, apply_wallpaper: bool = True) -> None:
+    def trigger_update(self, apply_wallpaper: bool = True,
+                       paced: bool = False) -> None:
         """Full-resolution render, used by the auto-update timer, the
         apply debounce, and the 'Update Now' button - this is the one that
-        actually becomes your desktop wallpaper."""
+        actually becomes your desktop wallpaper. `paced` (timer renders
+        only) spreads the work over paced_render_seconds."""
         if self._worker is not None and self._worker.isRunning():
             # A render is already in flight - remember that the settings
             # changed under it and go again when it finishes, otherwise
@@ -1428,7 +1651,7 @@ class MainWindow(QMainWindow):
         self.progress.show()
         self._worker = RenderWorker(
             dict(self.settings), list(self.cities), str(DEFAULT_OUTPUT),
-            width, height, apply_wallpaper=apply_wallpaper,
+            width, height, apply_wallpaper=apply_wallpaper, paced=paced,
         )
         self._worker.finished_ok.connect(self._on_render_done)
         self._worker.finished_err.connect(self._on_render_error)

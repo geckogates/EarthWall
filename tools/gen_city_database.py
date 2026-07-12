@@ -1,9 +1,11 @@
-"""Regenerate assets/city_database.json from the GeoNames cities15000
+"""Regenerate assets/city_database.json from the GeoNames cities5000
 dataset (https://www.geonames.org/, CC BY 4.0).
 
-Keeps cities with population >= 200k plus every national capital, sorted
-by population descending so search results surface major cities first.
-Run from the repo root with the venv active:
+Keeps cities with population >= 50k, plus every national capital (PPLC)
+and first-order admin-division capital (PPLA - US/Australian states,
+Canadian provinces, German Lander, Chinese provinces, ...) regardless of
+size, sorted by population descending so search results surface major
+cities first. Run from the repo root with the venv active:
 
     python tools/gen_city_database.py
 """
@@ -16,6 +18,8 @@ import requests
 
 UA = {"User-Agent": "Mozilla/5.0 (EarthWall map data fetch)"}
 OUT = Path(__file__).resolve().parent.parent / "assets" / "city_database.json"
+MIN_POPULATION = 50_000
+ALWAYS_KEEP_FEATURE_CODES = {"PPLC", "PPLA"}
 
 print("downloading countryInfo.txt ...")
 r = requests.get("https://download.geonames.org/export/dump/countryInfo.txt",
@@ -29,12 +33,12 @@ for line in r.text.splitlines():
     if len(cols) > 4:
         country_name[cols[0]] = cols[4]
 
-print("downloading cities15000.zip ...")
-r = requests.get("https://download.geonames.org/export/dump/cities15000.zip",
+print("downloading cities5000.zip ...")
+r = requests.get("https://download.geonames.org/export/dump/cities5000.zip",
                  headers=UA, timeout=300)
 r.raise_for_status()
 zf = zipfile.ZipFile(io.BytesIO(r.content))
-data = zf.read("cities15000.txt").decode("utf-8")
+data = zf.read("cities5000.txt").decode("utf-8")
 
 rows = []
 for line in data.splitlines():
@@ -44,9 +48,11 @@ for line in data.splitlines():
         pop = int(c[14])
     except (ValueError, IndexError):
         continue
-    # Keep big cities, plus national capitals (PPLC) of any size so every
-    # country's capital is searchable (Reykjavik, Bern, ...).
-    if pop < 200_000 and c[7] != "PPLC":
+    # Keep cities at or above the population floor, plus national capitals
+    # and state/province capitals of any size so every country's capital
+    # (Reykjavik, Bern, Nuuk, Vaduz, Male, Apia, ...) and major admin
+    # capitals are always searchable even if small.
+    if pop < MIN_POPULATION and c[7] not in ALWAYS_KEEP_FEATURE_CODES:
         continue
     name = c[2].strip()
     country = country_name.get(c[8], c[8])

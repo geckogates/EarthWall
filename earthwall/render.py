@@ -17,7 +17,11 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from .sun import subsolar_point
 from .moon import moon_phase, sublunar_point, illuminated_fraction
 from . import maps as maps_module
+from . import planets as planets_module
 from . import projections as projections_module
+
+# center_mode "view_<body>" -> the planets.viewpoint() body key.
+VIEWPOINT_CENTER_MODES = {f"view_{body}": body for body in planets_module.BODIES}
 
 # Decoding the source JPEGs is a fixed cost on every render regardless of
 # the requested output size. Since the same map set is typically
@@ -37,8 +41,16 @@ _RESIZED_CACHE: dict[tuple[str, int, int], tuple[Image.Image, Image.Image]] = {}
 _RESIZED_CACHE_MAX = 6
 
 
-def _load_maps(map_id: str) -> tuple[str, Image.Image, Image.Image]:
-    """Returns (resolved_map_id, day, night) at full source resolution."""
+# Resized working copies also persist to disk, so the first render after
+# a (re)start doesn't have to decode + LANCZOS the 10800x5400 sources
+# again - it loads the exact working-size JPEGs from the last run.
+_SCALED_DIR = Path.home() / ".cache" / "earthwall" / "scaled"
+
+RESIZE_FILTERS = {"lanczos": Image.LANCZOS, "bicubic": Image.BICUBIC,
+                  "bilinear": Image.BILINEAR, "box": Image.BOX}
+
+
+def _resolve_entry(map_id: str) -> tuple[str, dict]:
     available = maps_module.list_map_sets()
     if not available:
         # Fresh checkout - the imagery is downloaded, not shipped.
@@ -47,10 +59,15 @@ def _load_maps(map_id: str) -> tuple[str, Image.Image, Image.Image]:
             "Maps tab (or run tools/fetch_hires_maps.py).")
     if map_id not in available:
         map_id = next(iter(available))
+    return map_id, available[map_id]
+
+
+def _load_maps(map_id: str) -> tuple[str, Image.Image, Image.Image]:
+    """Returns (resolved_map_id, day, night) at full source resolution."""
+    map_id, entry = _resolve_entry(map_id)
     if map_id in _MAP_CACHE:
         return map_id, *_MAP_CACHE[map_id]
 
-    entry = available[map_id]
     day = Image.open(entry["day_path"]).convert("RGB")
     night = Image.open(entry["night_path"]).convert("RGB")
     if night.size != day.size:
@@ -62,22 +79,70 @@ def _load_maps(map_id: str) -> tuple[str, Image.Image, Image.Image]:
     return map_id, day, night
 
 
+def _scaled_paths(map_id: str, entry: dict, eq_w: int, eq_h: int,
+                  filter_name: str) -> tuple[Path, Path]:
+    """Disk-cache filenames keyed on source mtime (stale after the map is
+    re-downloaded) and the resize filter."""
+    try:
+        stamp = int(entry["day_path"].stat().st_mtime)
+    except OSError:
+        stamp = 0
+    base = f"{map_id}_{eq_w}x{eq_h}_{filter_name}_{stamp}"
+    return _SCALED_DIR / f"{base}_day.jpg", _SCALED_DIR / f"{base}_night.jpg"
+
+
 def _load_maps_at(map_id: str, eq_w: int, eq_h: int,
-                  cap_to_source: bool = False) -> tuple[Image.Image, Image.Image]:
-    map_id, day, night = _load_maps(map_id)
-    if cap_to_source and eq_w > day.size[0]:
-        # No point upsampling past the source: the warp would just be
-        # magnifying invented pixels.
-        eq_w, eq_h = day.size[0], day.size[0] // 2
-    if day.size == (eq_w, eq_h):
-        return day, night
+                  cap_to_source: bool = False,
+                  filter_name: str = "lanczos") -> tuple[Image.Image, Image.Image]:
+    map_id, entry = _resolve_entry(map_id)
+    if cap_to_source:
+        # Header-only read; no point upsampling past the source - the
+        # warp would just be magnifying invented pixels.
+        with Image.open(entry["day_path"]) as probe:
+            src_w = probe.size[0]
+        if eq_w > src_w:
+            eq_w, eq_h = src_w, src_w // 2
+
     key = (map_id, eq_w, eq_h)
-    if key not in _RESIZED_CACHE:
-        while len(_RESIZED_CACHE) >= _RESIZED_CACHE_MAX:
-            _RESIZED_CACHE.pop(next(iter(_RESIZED_CACHE)))
-        _RESIZED_CACHE[key] = (day.resize((eq_w, eq_h), Image.LANCZOS),
-                               night.resize((eq_w, eq_h), Image.LANCZOS))
-    return _RESIZED_CACHE[key]
+    if key in _RESIZED_CACHE:
+        return _RESIZED_CACHE[key]
+
+    day_p, night_p = _scaled_paths(map_id, entry, eq_w, eq_h, filter_name)
+    if day_p.exists() and night_p.exists():
+        try:
+            pair = (Image.open(day_p).convert("RGB"),
+                    Image.open(night_p).convert("RGB"))
+        except Exception:
+            pair = None
+        if pair and pair[0].size == (eq_w, eq_h):
+            _store_resized(key, pair)
+            return pair
+
+    resample = RESIZE_FILTERS.get(filter_name, Image.LANCZOS)
+    map_id, day, night = _load_maps(map_id)
+    if day.size != (eq_w, eq_h):
+        day = day.resize((eq_w, eq_h), resample)
+        night = night.resize((eq_w, eq_h), resample)
+    _store_resized(key, (day, night))
+    try:
+        _SCALED_DIR.mkdir(parents=True, exist_ok=True)
+        # Drop copies made from an older source file (the map was
+        # re-downloaded); other working sizes of the current source stay.
+        stamp = day_p.stem.split("_")[-2]
+        for old in _SCALED_DIR.glob(f"{map_id}_*"):
+            if old.stem.split("_")[-2] != stamp:
+                old.unlink(missing_ok=True)
+        day.save(day_p, quality=90)
+        night.save(night_p, quality=90)
+    except OSError:
+        pass  # disk cache is best-effort only
+    return day, night
+
+
+def _store_resized(key, pair) -> None:
+    while len(_RESIZED_CACHE) >= _RESIZED_CACHE_MAX:
+        _RESIZED_CACHE.pop(next(iter(_RESIZED_CACHE)))
+    _RESIZED_CACHE[key] = pair
 
 
 def invalidate_map_cache(map_id: str | None = None) -> None:
@@ -147,14 +212,18 @@ def _composite_day_night(day_img: Image.Image, night_img: Image.Image,
                           moon_lat: float | None = None,
                           moon_lon: float | None = None,
                           moon_illum: float = 0.0,
-                          moon_glow_intensity: float = 0.0) -> Image.Image:
+                          moon_glow_intensity: float = 0.0,
+                          shadow_brightness: float = 0.12) -> Image.Image:
     w, h = day_img.size
     mask = _day_night_mask(w, h, sub_lat, sub_lon, twilight_width_deg)[:, :, None]
 
     day_arr = np.asarray(day_img, dtype=np.float32)
     night_arr = np.asarray(night_img, dtype=np.float32) * night_light_brightness
 
-    dim_day = day_arr * 0.12
+    # How much of the day map still shows through Earth's shadow: 0 keeps
+    # the night side pitch black (city lights only), higher values leave
+    # the shadowed surface faintly visible like a moonlit photo.
+    dim_day = day_arr * shadow_brightness
     night_layer = np.maximum(night_arr, dim_day)
 
     out = day_arr * mask + night_layer * (1 - mask)
@@ -270,10 +339,16 @@ def _star_field(width: int, height: int, density: float,
     return np.maximum(field, np.array(background, dtype=np.uint8))
 
 
-def _draw_moon_overlay(img: Image.Image, when: datetime, position: str) -> Image.Image:
+def draw_moon_overlay(img: Image.Image, when: datetime, position: str) -> Image.Image:
     """Draw the current moon phase as a small shaded disc in a corner of
     the final canvas. Works in output space, after any projection warp, so
-    it renders identically for every projection."""
+    it renders identically for every projection. Public (used outside this
+    module too): it's a corner-of-the-*whole-screen* decoration, not a
+    per-hemisphere/per-monitor marker, so callers that compose several
+    sub-renders into one final image (Antipode, per-monitor tiling) should
+    suppress `show_moon` in each sub-render and call this once on the
+    fully-assembled result instead - see render._render_globe_antipode and
+    gui_worker.RenderWorker._render_per_monitor."""
     phase = moon_phase(when)
     w, h = img.size
     size = max(24, h // 12)
@@ -315,24 +390,24 @@ def _draw_moon_overlay(img: Image.Image, when: datetime, position: str) -> Image
 
 
 def _draw_city_markers(img: Image.Image, cities: list[dict], now_utc: datetime,
-                        xy_fn) -> Image.Image:
+                        xy_fn, time_format: str = "24h",
+                        show_name: bool = True,
+                        show_time: bool = True) -> Image.Image:
     """xy_fn(lon, lat) -> (x, y) canvas coords, or None if the point isn't
-    visible in the current projection (e.g. far side of the globe view)."""
+    visible in the current projection (e.g. far side of the globe view).
+    The label shows name and/or local time (12 h or 24 h clock); with both
+    off only the dot is drawn."""
     draw = ImageDraw.Draw(img, "RGBA")
     w, h = img.size
     font_size = max(11, w // 220)
     font = _load_font(font_size)
+    fmt = "%I:%M %p" if time_format == "12h" else "%H:%M"
 
     for city in cities:
         pos = xy_fn(city["lon"], city["lat"])
         if pos is None:
             continue
         x, y = pos
-
-        try:
-            local_time = now_utc.astimezone(ZoneInfo(city["tz"])).strftime("%H:%M")
-        except Exception:
-            local_time = "--:--"
 
         color = tuple(city.get("color", (255, 210, 60)))
         marker_r = max(3, font_size // 3)
@@ -342,7 +417,19 @@ def _draw_city_markers(img: Image.Image, cities: list[dict], now_utc: datetime,
             fill=(*color, 255), outline=(20, 20, 20, 255), width=2,
         )
 
-        label = f"{city['name']}  {local_time}"
+        parts = []
+        if show_name:
+            parts.append(city["name"])
+        if show_time:
+            try:
+                local = now_utc.astimezone(ZoneInfo(city["tz"])).strftime(fmt)
+                # %I zero-pads the hour; "07:15 PM" reads worse than "7:15 PM"
+                parts.append(local.lstrip("0") or local)
+            except Exception:
+                parts.append("--:--")
+        if not parts:
+            continue  # dot only
+        label = "  ".join(parts)
         text_bbox = draw.textbbox((0, 0), label, font=font)
         tw, th = text_bbox[2] - text_bbox[0], text_bbox[3] - text_bbox[1]
         pad_x, pad_y = 8, 5
@@ -547,6 +634,46 @@ def _draw_earthquakes(img: Image.Image, quakes: list[dict], xy_fn) -> Image.Imag
     return img
 
 
+def _render_globe_antipode(width: int, height: int, cities: list[dict],
+                            center_lon: float, center_lat: float,
+                            shared_kwargs: dict, pace) -> Image.Image:
+    """"Globe: Day & Night (Antipode)" - two ordinary globe renders side by
+    side: the user's chosen viewpoint (left) and its antipode, the point
+    diametrically opposite it on Earth (right) - reusing the single-globe
+    pipeline unchanged for each half, so every effect (atmosphere, clouds,
+    markers...) just works. The antipode of (lat, lon) is (-lat, lon+180);
+    since a globe view only ever shows one hemisphere, that's exactly the
+    center point of the hemisphere hidden on the left."""
+    left_w = width // 2
+    right_w = width - left_w
+    anti_lon = ((center_lon + 360.0) % 360.0) - 180.0
+    anti_lat = -center_lat
+
+    # The moon-phase icon is a corner-of-the-whole-screen decoration, not
+    # a per-hemisphere marker - suppress it in both halves and draw it
+    # once on the fully composited canvas below, so "top right" means the
+    # top right of the whole two-globe image, not of whichever half.
+    show_moon = shared_kwargs["show_moon"]
+    moon_position = shared_kwargs["moon_position"]
+    sub_kwargs = dict(shared_kwargs, show_moon=False)
+
+    left = render_image(left_w, height, cities, projection="globe",
+                        center_mode="fixed", lat_mode="custom",
+                        center_lon=center_lon, center_lat=center_lat,
+                        pace=pace, **sub_kwargs)
+    right = render_image(right_w, height, cities, projection="globe",
+                         center_mode="fixed", lat_mode="custom",
+                         center_lon=anti_lon, center_lat=anti_lat,
+                         pace=pace, **sub_kwargs)
+
+    canvas = Image.new("RGB", (width, height))
+    canvas.paste(left, (0, 0))
+    canvas.paste(right, (left_w, 0))
+    if show_moon:
+        canvas = draw_moon_overlay(canvas, shared_kwargs["when"], moon_position)
+    return canvas
+
+
 def render_image(width: int, height: int,
            cities: list[dict], when: datetime | None = None,
            map_id: str = "blue_marble_july", center_lon: float = 0.0,
@@ -567,6 +694,7 @@ def render_image(width: int, height: int,
            straight_equator: bool = False,
            fill_screen: bool = False,
            fill_poles: bool = True,
+           globe_view_distance_km: float = 0.0,
            rotation_speed_deg_per_min: float = 1.0,
            night_cloud_darken: float = 0.0,
            night_light_brightness: float = 1.0,
@@ -576,7 +704,14 @@ def render_image(width: int, height: int,
            show_sun_marker: bool = False,
            show_moon_marker: bool = False,
            hurricanes: list[dict] | None = None,
-           earthquakes: list[dict] | None = None) -> Image.Image:
+           earthquakes: list[dict] | None = None,
+           shadow_brightness: float = 0.12,
+           marker_time_format: str = "24h",
+           marker_show_name: bool = True,
+           marker_show_time: bool = True,
+           resize_filter: str = "lanczos",
+           warp_sampling: str = "bilinear",
+           pace=None) -> Image.Image:
     """Render one wallpaper frame and return it as a PIL image.
 
     `center_mode`: "fixed" uses `center_lon`/`center_lat` as-is;
@@ -602,6 +737,14 @@ def render_image(width: int, height: int,
     projection keeps its normal equatorial aspect (the equator stays a
     straight horizontal line, nothing warps) and the camera just slides
     up/down it so `center_lat` sits at the middle of the screen.
+    `globe_view_distance_km`, when > 0, switches the globe from an
+    orthographic view (infinitely far away, the default) to a real
+    perspective view from that altitude above the surface - the closer
+    the distance, the less of the sphere is visible within the same-size
+    disc (a low-orbit view is a tight zoomed-in cap; a lunar-distance view
+    is nearly a full hemisphere, same as orthographic). `projection`
+    "globe_antipode" renders two ordinary globe views side by side: the
+    chosen viewpoint, and its antipode (the diametrically opposite point).
     `fill_screen`
     continues the projection past its own edges at the same scale - the
     world wraps across ±180° and over the poles until the canvas edge -
@@ -612,7 +755,12 @@ def render_image(width: int, height: int,
     `hurricanes`/`earthquakes` are pre-fetched event lists (see
     weather.py) drawn as markers; center_mode "storm" follows the
     strongest active hurricane (falling back to `center_lon`/`center_lat`
-    when there are no active storms).
+    when there are no active storms). center_mode "view_<body>" (sun,
+    moon, mercury, venus, mars, jupiter, saturn, uranus, neptune) centers
+    the view on that body's real current sub-point on Earth *and*
+    overrides `globe_view_distance_km` with its real current distance
+    (see planets.viewpoint) - a live, auto-tracking "what does Earth look
+    like from Mars right now" viewpoint, recomputed every render.
     """
     when = when or datetime.now().astimezone()
     sub_lat, sub_lon = subsolar_point(when)
@@ -641,6 +789,9 @@ def render_image(width: int, height: int,
         strongest = max(hurricanes, key=lambda s: s.get("intensity_kt") or 0)
         center_lon = strongest["lon"]
         follow_lat_target = strongest["lat"]
+    elif center_mode in VIEWPOINT_CENTER_MODES:
+        follow_lat_target, center_lon, globe_view_distance_km = (
+            planets_module.viewpoint(VIEWPOINT_CENTER_MODES[center_mode], when))
     if lat_mode == "equator":
         center_lat = 0.0
     elif lat_mode == "object" and follow_lat_target is not None:
@@ -651,7 +802,24 @@ def render_image(width: int, height: int,
                min(projections_module.ZOOM_MAX, float(zoom)))
     center_lat = max(-90.0, min(90.0, float(center_lat)))
 
+    if projection == "globe_antipode":
+        keys = ("map_id", "when", "twilight_width_deg", "cloud_layer",
+                "cloud_opacity", "background", "show_moon", "moon_position",
+                "show_stars", "star_density", "twilight_glow", "zoom",
+                "night_cloud_darken", "night_light_brightness",
+                "atmosphere_glow", "atmosphere_glow_intensity",
+                "moon_glow_intensity", "show_sun_marker", "show_moon_marker",
+                "hurricanes", "earthquakes", "shadow_brightness",
+                "marker_time_format", "marker_show_name", "marker_show_time",
+                "resize_filter", "warp_sampling", "globe_view_distance_km")
+        _local = locals()
+        shared = {k: _local[k] for k in keys}
+        return _render_globe_antipode(width, height, cities, center_lon,
+                                      center_lat, shared, pace)
+
     proj = projections_module.resolve(projection)
+    if proj.id == "globe" and globe_view_distance_km:
+        proj = projections_module.Globe(globe_view_distance_km)
     # The plain equirectangular fast path fills the screen by stretching;
     # with extend enabled we skip it so the map keeps its true 2:1 shape
     # and the empty bands are filled by continuing the world instead.
@@ -696,13 +864,19 @@ def render_image(width: int, height: int,
     # actually being fast versus doing full-resolution work and throwing
     # most of it away at the final resize.
     day_img, night_img = _load_maps_at(map_id, eq_w, eq_h,
-                                       cap_to_source=not plain_equirect)
+                                       cap_to_source=not plain_equirect,
+                                       filter_name=resize_filter)
+    if pace is not None:
+        pace()
 
     composite = _composite_day_night(
         day_img, night_img, sub_lat, sub_lon, twilight_width_deg, twilight_glow,
         night_light_brightness=night_light_brightness,
         moon_lat=moon_lat, moon_lon=moon_lon, moon_illum=moon_illum,
-        moon_glow_intensity=moon_glow_intensity)
+        moon_glow_intensity=moon_glow_intensity,
+        shadow_brightness=shadow_brightness)
+    if pace is not None:
+        pace()
 
     if cloud_layer is not None and night_cloud_darken > 0:
         # Same day/night mask used for the composite blend, rolled to match
@@ -714,6 +888,8 @@ def render_image(width: int, height: int,
 
     composite = _roll_longitude(composite, center_lon)
     composite = composite.filter(ImageFilter.UnsharpMask(radius=1.5, percent=60, threshold=2))
+    if pace is not None:
+        pace()
 
     if cloud_layer is not None:
         if night_mask_for_clouds is not None:
@@ -737,9 +913,14 @@ def render_image(width: int, height: int,
             fit = "extend" if fill_poles else "extend_x"
         else:
             fit = "fit"
+        # The warp grid only depends on these view parameters, so repeat
+        # renders of an unchanged view can reuse it (see _WARP_CACHE).
+        warp_key = (proj.id, round(center_lat, 3), round(zoom, 3), fit,
+                    round(pan_y, 4), width, height)
         final, to_xy = projections_module.reproject(
             composite, proj, width, height, background, background_layer,
-            zoom=zoom, fit=fit, pan_y=pan_y)
+            zoom=zoom, fit=fit, pan_y=pan_y, sampling=warp_sampling,
+            pace=pace, cache_key=warp_key)
 
         def xy_fn(lon: float, lat: float):
             rel_lon = ((lon - center_lon + 180) % 360) - 180
@@ -763,12 +944,15 @@ def render_image(width: int, height: int,
         final = _draw_earthquakes(final, earthquakes, xy_fn)
     if hurricanes:
         final = _draw_hurricanes(final, hurricanes, xy_fn)
-    final = _draw_city_markers(final, cities, when.astimezone(), xy_fn)
+    final = _draw_city_markers(final, cities, when.astimezone(), xy_fn,
+                               time_format=marker_time_format,
+                               show_name=marker_show_name,
+                               show_time=marker_show_time)
     final = _draw_sky_markers(final, xy_fn, sub_lat, sub_lon, moon_lat, moon_lon,
                                show_sun_marker, show_moon_marker)
 
     if show_moon:
-        final = _draw_moon_overlay(final, when, moon_position)
+        final = draw_moon_overlay(final, when, moon_position)
 
     return final
 

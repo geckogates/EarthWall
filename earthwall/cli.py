@@ -10,6 +10,7 @@ from pathlib import Path
 from .render import render
 from .wallpaper import set_wallpaper, detect_desktop
 from . import monitors as monitors_module
+from . import planets as planets_module
 from . import projections as projections_module
 
 DEFAULT_OUTPUT = Path.home() / ".cache" / "earthwall" / "current.png"
@@ -52,12 +53,18 @@ def main() -> None:
                          help="Longitude to center the map on (default 0).")
     parser.add_argument("--center-mode", default="fixed",
                          choices=["fixed", "subsolar", "antisolar", "sublunar",
-                                  "antilunar", "rotating", "storm"],
+                                  "antilunar", "rotating", "storm",
+                                  *(f"view_{b}" for b in planets_module.BODIES)],
                          help="'fixed' uses --center-lon; 'subsolar' follows the sun; "
                               "'antisolar' centers the night side; 'sublunar' follows "
                               "the moon; 'antilunar' centers its antipode; 'rotating' "
                               "drifts the view continuously (see --rotation-speed); "
-                              "'storm' follows the strongest active hurricane.")
+                              "'storm' follows the strongest active hurricane; "
+                              "'view_sun'/'view_moon'/'view_mercury'/'view_venus'/"
+                              "'view_mars'/'view_jupiter'/'view_saturn'/'view_uranus'/"
+                              "'view_neptune' center on that body's real current "
+                              "sub-point and auto-set --globe-view-distance-km to its "
+                              "real current distance (globe projection only).")
     parser.add_argument("--rotation-speed", type=float, default=1.0,
                          help="Degrees of longitude per minute for --center-mode "
                               "rotating (default 1.0 = one revolution per 6 hours).")
@@ -89,6 +96,14 @@ def main() -> None:
                          help="With --fill, only wrap east-west: keep the "
                               "background past the poles instead of "
                               "over-the-pole content.")
+    parser.add_argument("--globe-view-distance-km", type=float, default=0.0,
+                         help="Globe projection only: view from this many km "
+                              "above the surface instead of orthographic "
+                              "(0, default) - e.g. 400 (low orbit), 35786 "
+                              "(geostationary), 384400 (the Moon). Closer "
+                              "distances show less of the sphere in the same "
+                              "size disc; zoom=1.0 always fits the screen "
+                              "the same regardless of distance.")
     parser.add_argument("--show-hurricanes", action="store_true",
                          help="Mark active tropical cyclones (NOAA NHC feed).")
     parser.add_argument("--show-earthquakes", action="store_true",
@@ -163,6 +178,7 @@ def main() -> None:
                straight_equator=args.straight_equator,
                fill_screen=args.fill,
                fill_poles=not args.no_fill_poles,
+               globe_view_distance_km=args.globe_view_distance_km,
                hurricanes=hurricanes,
                earthquakes=earthquakes,
                show_moon=args.show_moon, moon_position=args.moon_position,

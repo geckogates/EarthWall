@@ -42,6 +42,11 @@ class CityDialog(QDialog):
         completer_names = sorted({f"{c[0]}, {c[1]}" for c in CITY_DATABASE})
         completer = QCompleter(completer_names)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
+        # Default QCompleter matching is prefix-only, so typing a country
+        # name (e.g. "Bahrain") would never match "Manama, Bahrain" - only
+        # city names anchored at the start would show up. Contains-matching
+        # lets country names, and partial words anywhere, find a match too.
+        completer.setFilterMode(Qt.MatchContains)
         completer.activated.connect(self._on_pick_from_search)
         self.search_box.setCompleter(completer)
         layout.addWidget(self.search_box)

@@ -35,14 +35,17 @@ def cloud_data_age_seconds() -> float | None:
     return None
 
 
-def get_cloud_layer(timeout: float = 6.0, force: bool = False) -> Image.Image | None:
+def get_cloud_layer(timeout: float = 6.0, force: bool = False,
+                    max_age: float = CACHE_MAX_AGE) -> Image.Image | None:
     """Return an RGBA cloud layer image (white clouds, transparent elsewhere),
     or None if it couldn't be fetched and there's no usable cache. `force`
     skips the still-fresh cache and re-downloads (the GUI's "download
-    clouds now" button)."""
+    clouds now" button); `max_age` is how old the cache may get before a
+    refresh is attempted (the source itself updates every ~3 hours, so
+    smaller values just retry sooner after an outage)."""
     if CACHE_PATH.exists() and not force:
         age = time.time() - CACHE_PATH.stat().st_mtime
-        if age < CACHE_MAX_AGE:
+        if age < max_age:
             try:
                 return Image.open(CACHE_PATH).convert("RGBA")
             except Exception:

@@ -383,23 +383,79 @@ class AzimuthalEqualArea(_Azimuthal):
         return 2 * math.sin(c / 2)
 
 
+EARTH_RADIUS_KM = 6371.0
+
+# (label, distance in km above the surface) shared between the View tab's
+# distance combo and the Advanced Graphics benchmark; 0.0 = orthographic
+# (infinite distance, the classic globe look). "custom" opens a spin box.
+GLOBE_DISTANCE_PRESETS = [
+    ("Orthographic (infinite distance)", 0.0),
+    ("Low Earth orbit (~400 km, e.g. the ISS)", 400.0),
+    ("Geostationary orbit (~35,786 km)", 35786.0),
+    ("The Moon (~384,400 km)", 384400.0),
+    ("The Sun (~149,600,000 km / 1 AU)", 149600000.0),
+    ("Mars, average distance (~225,000,000 km)", 225000000.0),
+    ("Custom", "custom"),
+]
+
+
 class Globe(_Azimuthal):
-    # Orthographic: Earth as seen from space, centered on the center
-    # meridian. The far hemisphere is hidden. Zoom and non-equatorial
-    # viewpoints are handled generically: zoom by `reproject(zoom=...)`,
-    # view latitude by wrapping in ObliqueAspect - so both work the same
-    # way for every projection, not just the globe.
+    # Orthographic (distance_km=None, the default): Earth as seen from
+    # infinitely far away, centered on the center meridian. The far
+    # hemisphere is hidden. Zoom and non-equatorial viewpoints are handled
+    # generically: zoom by `reproject(zoom=...)`, view latitude by
+    # wrapping in ObliqueAspect - so both work the same way for every
+    # projection, not just the globe.
+    #
+    # With `distance_km` set, this becomes Snyder's General (Vertical
+    # Near-Side) Perspective projection instead - Earth as seen from a
+    # finite distance (low orbit, the Moon, the Sun...), which is what a
+    # camera actually sees: less of the globe is in view the closer you
+    # are, because the horizon is nearer. The (c, rho) pair this returns
+    # is normalized by the disc radius at the horizon, `rho_max`, so the
+    # limb always lands at plane radius 1 - the same half_w/half_h as the
+    # orthographic case - meaning `reproject`'s zoom=1.0 scale (which only
+    # depends on half_w/half_h) fits the screen identically at every
+    # distance; only how much of the sphere fits inside that fixed disc
+    # changes. As distance_km -> infinity this converges on the plain
+    # orthographic formulas above (the P -> inf limit).
     id, label = "globe", "Globe"
     extend_mode = "none"  # nothing beyond the limb - it's behind the planet
     half_w = half_h = 1.0
 
+    def __init__(self, distance_km: float | None = None):
+        if distance_km and distance_km > 0:
+            # P = distance from Earth's center in Earth radii.
+            self.P = 1.0 + float(distance_km) / EARTH_RADIUS_KM
+            self._c_horizon = math.acos(1.0 / self.P)
+            self.rho_max = math.sqrt((self.P - 1.0) / (self.P + 1.0))
+        else:
+            self.P = None
+
     def _c_of_rho(self, rho):
-        return np.arcsin(np.clip(rho, -1, 1))
+        if self.P is None:
+            return np.arcsin(np.clip(rho, -1, 1))
+        # Solve rho_max*rho_n*(P - cos c) = (P-1) sin c for cos c = u via
+        # the quadratic obtained by squaring both sides (valid since both
+        # sides are non-negative over the visible cap 0 <= c <= c_horizon).
+        raw = np.clip(rho, 0.0, 1.0) * self.rho_max
+        P = self.P
+        a = raw ** 2 + (P - 1.0) ** 2
+        b = -2.0 * raw ** 2 * P
+        c0 = raw ** 2 * P ** 2 - (P - 1.0) ** 2
+        disc = np.clip(b * b - 4 * a * c0, 0.0, None)
+        u = np.clip((-b + np.sqrt(disc)) / (2 * a), -1.0, 1.0)
+        return np.arccos(u)
 
     def _rho_of_c(self, c):
-        if c > math.pi / 2:
-            return None  # on the far side
-        return math.sin(c)
+        if self.P is None:
+            if c > math.pi / 2:
+                return None  # on the far side
+            return math.sin(c)
+        if c > self._c_horizon:
+            return None  # beyond the horizon at this distance
+        raw = math.sin(c) * (self.P - 1.0) / (self.P - math.cos(c))
+        return raw / self.rho_max
 
 
 class ObliqueAspect(_Projection):
@@ -446,17 +502,40 @@ class ObliqueAspect(_Projection):
         return self.base.forward(lon_r, lat_r)
 
 
+class GlobeAntipode(_Projection):
+    """Sentinel entry only, so it lists in the GUI/CLI like a normal
+    projection - the actual two-globe-side-by-side composition (the
+    user's chosen viewpoint next to its antipode) is handled specially in
+    render.render_image *before* any projection is resolved, by rendering
+    two ordinary "globe" views and pasting them side by side. This class's
+    inverse/forward are never called."""
+    id, label = "globe_antipode", "Globe: Day & Night (Antipode)"
+    extend_mode = "none"
+    half_w = half_h = 1.0
+
+    def inverse(self, X, Y):
+        raise NotImplementedError(
+            "globe_antipode is composed in render.py, not warped directly")
+
+    def forward(self, lon, lat):
+        raise NotImplementedError(
+            "globe_antipode is composed in render.py, not warped directly")
+
+
 ZOOM_MIN, ZOOM_MAX = 0.5, 8.0
 
 
 PROJECTIONS: dict[str, _Projection] = {p.id: p for p in [
     Globe(), Equirectangular(), VanDerGrinten(), Miller(), Mercator(),
     TransverseMercator(), Robinson(), Mollweide(), Hammer(), Sinusoidal(),
-    AzimuthalEquidistant(), AzimuthalEqualArea(),
+    AzimuthalEquidistant(), AzimuthalEqualArea(), GlobeAntipode(),
 ]}
 
 # What the GUI/CLI expose: every real projection plus "random".
 RANDOM_ID = "random"
+# Never chosen by "random": equirectangular is the fast-path baseline, and
+# globe_antipode is a composed sentinel with no real inverse/forward.
+_RANDOM_EXCLUDE = ("equirectangular", "globe_antipode")
 
 
 def display_choices() -> list[tuple[str, str]]:
@@ -469,7 +548,7 @@ def resolve(projection_id: str) -> _Projection:
     """Map an id (possibly 'random' or unknown) to a concrete projection."""
     if projection_id == RANDOM_ID:
         return PROJECTIONS[random.choice([k for k in PROJECTIONS
-                                          if k != "equirectangular"])]
+                                          if k not in _RANDOM_EXCLUDE])]
     return PROJECTIONS.get(projection_id, PROJECTIONS["equirectangular"])
 
 
@@ -492,6 +571,25 @@ def _sample_bilinear(src: np.ndarray, lon: np.ndarray, lat: np.ndarray) -> np.nd
     top = src[y0c, x0w] * (1 - wx) + src[y0c, x1w] * wx
     bot = src[y1c, x0w] * (1 - wx) + src[y1c, x1w] * wx
     return (top * (1 - wy) + bot * wy).astype(np.uint8)
+
+
+def _sample_nearest(src: np.ndarray, lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+    """Nearest-neighbour variant of _sample_bilinear - about 3x faster,
+    slightly blockier; selectable through the benchmark window."""
+    h, w = src.shape[:2]
+    x = (np.round((lon / (2 * math.pi) + 0.5) * w - 0.5).astype(np.int64)) % w
+    y = np.clip(np.round((0.5 - lat / math.pi) * h - 0.5).astype(np.int64), 0, h - 1)
+    return src[y, x]
+
+
+# The inverse mapping (which lon/lat each output pixel shows) depends only
+# on the view - projection, zoom, tilt/pan, fit, canvas size - not on the
+# time of day, so between auto-updates it's identical. Caching it skips
+# the entire per-pixel projection math on repeat renders; only the
+# sampling remains. A 4K entry is ~100 MB (two float32 grids + a bool
+# mask), so keep just a couple.
+_WARP_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+_WARP_CACHE_MAX = 3
 
 
 def extend_plane(proj: _Projection, Xg: np.ndarray, Yg: np.ndarray,
@@ -525,7 +623,8 @@ def extend_plane(proj: _Projection, Xg: np.ndarray, Yg: np.ndarray,
 def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
               background: tuple[int, int, int] = (0, 0, 0),
               background_layer: np.ndarray | None = None,
-              zoom: float = 1.0, fit: str = "fit", pan_y: float = 0.0):
+              zoom: float = 1.0, fit: str = "fit", pan_y: float = 0.0,
+              sampling: str = "bilinear", pace=None, cache_key: tuple | None = None):
     """Project a (already re-centered) equirectangular composite onto a
     width x height canvas, letterboxed on `background` (or, if
     `background_layer` is given, on that full-canvas HxWx3 image - used
@@ -547,36 +646,44 @@ def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
     scale = min(width / (2 * proj.half_w), height / (2 * proj.half_h)) * zoom
     cx, cy = width / 2.0, height / 2.0
 
-    X = (np.arange(width, dtype=np.float64) + 0.5 - cx) / scale
-    Y = pan_y + (cy - (np.arange(height, dtype=np.float64) + 0.5)) / scale
-    Xg, Yg = np.meshgrid(X, Y)
+    cached = _WARP_CACHE.get(cache_key) if cache_key is not None else None
+    if cached is not None:
+        lon, lat, valid = cached
+    else:
+        X = (np.arange(width, dtype=np.float64) + 0.5 - cx) / scale
+        Y = pan_y + (cy - (np.arange(height, dtype=np.float64) + 0.5)) / scale
+        Xg, Yg = np.meshgrid(X, Y)
 
-    full = fit == "extend"
-    east_west = fit == "extend_x"
-    extend = (full or east_west) and proj.extend_mode != "none"
-    if extend:
-        if proj.extend_mode in ("fold", "fold_x_only"):
-            Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=full)
-        elif east_west and proj.id == "azimuthal_equidistant":
-            # East-west-only replaces the natural ring continuation with
-            # the same horizontal wrap the other projections use.
-            Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=False)
+        full = fit == "extend"
+        east_west = fit == "extend_x"
+        extend = (full or east_west) and proj.extend_mode != "none"
+        if extend:
+            if proj.extend_mode in ("fold", "fold_x_only"):
+                Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=full)
+            elif east_west and proj.id == "azimuthal_equidistant":
+                # East-west-only replaces the natural ring continuation
+                # with the same horizontal wrap the others use.
+                Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=False)
 
-    lon, lat, valid = proj.inverse(Xg, Yg)
-    if extend:
-        if full:
-            # The continuation covers the whole canvas by construction:
-            # "natural" inverses are defined everywhere, and folded
-            # coordinates always land in-region (up to float noise at
-            # the seams).
-            valid = np.ones(valid.shape, dtype=bool)
-        else:
-            # Horizontal coverage is guaranteed by the wrap; the
-            # projection's own vertical bounds decide the rest, so
-            # nothing continues past the poles.
-            valid = np.abs(Yg) <= proj.half_h + _EPS
-    lon = np.nan_to_num(lon, nan=0.0)
-    lat = np.nan_to_num(lat, nan=0.0)
+        lon, lat, valid = proj.inverse(Xg, Yg)
+        if extend:
+            if full:
+                # The continuation covers the whole canvas by
+                # construction: "natural" inverses are defined everywhere,
+                # and folded coordinates always land in-region (up to
+                # float noise at the seams).
+                valid = np.ones(valid.shape, dtype=bool)
+            else:
+                # Horizontal coverage is guaranteed by the wrap; the
+                # projection's own vertical bounds decide the rest, so
+                # nothing continues past the poles.
+                valid = np.abs(Yg) <= proj.half_h + _EPS
+        lon = np.nan_to_num(lon, nan=0.0).astype(np.float32)
+        lat = np.nan_to_num(lat, nan=0.0).astype(np.float32)
+        if cache_key is not None:
+            while len(_WARP_CACHE) >= _WARP_CACHE_MAX:
+                _WARP_CACHE.pop(next(iter(_WARP_CACHE)))
+            _WARP_CACHE[cache_key] = (lon, lat, valid)
 
     src = np.asarray(equirect.convert("RGB"))
     out = np.empty((height, width, 3), dtype=np.uint8)
@@ -584,8 +691,19 @@ def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
         out[:] = background_layer
     else:
         out[:] = np.array(background, dtype=np.uint8)
-    sampled = _sample_bilinear(src, lon, lat)
-    out[valid] = sampled[valid]
+
+    sample = _sample_nearest if sampling == "nearest" else _sample_bilinear
+    # Sample in horizontal bands: with a pacer this spreads the heaviest
+    # per-pixel work into small slices with breathing room between them.
+    bands = 8 if pace is not None else 1
+    step = max(1, math.ceil(height / bands))
+    for row in range(0, height, step):
+        sl = slice(row, min(height, row + step))
+        sampled = sample(src, lon[sl], lat[sl])
+        v = valid[sl]
+        out[sl][v] = sampled[v]
+        if pace is not None:
+            pace()
 
     def to_xy(rel_lon_deg: float, lat_deg: float):
         result = proj.forward(math.radians(rel_lon_deg), math.radians(lat_deg))
