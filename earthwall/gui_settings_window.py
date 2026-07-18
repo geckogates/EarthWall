@@ -1,0 +1,514 @@
+"""
+The fork's reorganized settings window.
+
+SettingsWindow subclasses upstream's MainWindow and lets it build ALL of
+its widgets first (super()._build_ui()), then re-houses them into a
+5-tab layout:
+
+    General        - upstream's General page + fork render scheduling,
+                     the Advanced Graphics dialog, and the UI-layout
+                     switch (this window vs upstream's original).
+    Maps & Layers  - a compact map picker (full list in a Manage Maps
+                     popup, incl. the built-in imagery downloader) and a
+                     quick Layers list: Day/Night, Clouds, Hazards, City
+                     weather, Sky, Moon - each row a toggle + live status
+                     + an Advanced popup holding the detailed controls.
+    Projection     - the fork's projection/zoom/fill/globe-distance tab.
+    Location       - view-center tracking + click-to-pick map, and city
+                     management (summary + Manage Cities popup hosting
+                     upstream's full cities page).
+    Display        - upstream's Map View & Display page unchanged.
+
+Because every upstream widget is created by upstream's own builders and
+merely re-parented, upstream's _load_settings_into_ui /
+_on_settings_changed / hazard-style / profile / city logic all keep
+working without modification - gui_main_window.py itself stays pristine
+(pick the "classic" UI layout to see it exactly as upstream ships it).
+"""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QThread, QTimer
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGroupBox,
+    QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QTabWidget, QVBoxLayout, QWidget,
+)
+
+from . import clouds as clouds_module
+from . import maps as maps_module
+from . import settings as settings_module
+from .gui_main_window import MainWindow, WALLPAPER_BASE, PREVIEW_OUTPUT, \
+    PREVIEW_DEBOUNCE_MS
+from .gui_map_download import MapDownloadBox
+from .gui_power import DisplayPowerWatcher
+from .gui_view_tabs import (
+    LocationPanel, MoonPanel, NightExtrasPanel, PerformancePanel,
+    ProjectionTab, SkyPanel,
+)
+from .gui_worker import RenderWorker
+from .wallpaper import pick_next_wallpaper_path
+
+
+def _take_group_box(page: QWidget, title: str) -> QGroupBox:
+    """Detach and return the QGroupBox with the given title from a page
+    built by one of upstream's tab builders."""
+    layout = page.layout()
+    for i in range(layout.count()):
+        w = layout.itemAt(i).widget()
+        if isinstance(w, QGroupBox) and w.title() == title:
+            layout.removeWidget(w)
+            w.setParent(None)
+            return w
+    raise LookupError(f"group box {title!r} not found")
+
+
+def _take_widget(widget: QWidget) -> QWidget:
+    """Detach a specific widget from whatever layout currently owns it."""
+    parent = widget.parentWidget()
+    if parent is not None and parent.layout() is not None:
+        parent.layout().removeWidget(widget)
+    widget.setParent(None)
+    return widget
+
+
+class SettingsWindow(MainWindow):
+    def __init__(self):
+        super().__init__()
+        # Display power watcher (Windows): lets auto-updates skip while
+        # the monitor sleeps and catch up the moment it wakes. Inert on
+        # other platforms (display_on stays True).
+        self._update_pending = False
+        self._power_watcher = DisplayPowerWatcher(self)
+        try:
+            self._power_watcher.register(int(self.winId()))
+        except Exception:
+            pass
+        self._power_watcher.display_changed.connect(self._on_display_power)
+
+    # ------------------------------------------------------------ layout
+    def _build_ui(self) -> None:
+        # Let upstream build the preview pane and every widget with its
+        # normal wiring, then reorganize the tabs.
+        super()._build_ui()
+
+        tabs = self.centralWidget().findChild(QTabWidget)
+        pages = []
+        while tabs.count():
+            area = tabs.widget(0)
+            page = area.takeWidget() if isinstance(area, QScrollArea) else area
+            pages.append(page)
+            tabs.removeTab(0)
+            if isinstance(area, QScrollArea):
+                area.deleteLater()
+        general_page, maps_page, clouds_page, displays_page, cities_page = pages
+
+        # ---- Pull the sections we re-house out of upstream's pages ----
+        clouds_box = _take_group_box(clouds_page, "Live clouds")
+        night_side_box = _take_group_box(clouds_page, "Night side")
+        temp_box = _take_group_box(clouds_page, "City weather display")
+        hazards_box = _take_group_box(clouds_page, "Natural hazards (live data)")
+        twilight_box = _take_group_box(maps_page, "Day/night edge softness")
+        darkness_box = _take_group_box(maps_page, "Night side darkness")
+        clouds_page.deleteLater()  # empty shell now
+
+        # Layer-row toggles come out of their boxes; the boxes' remaining
+        # detail controls become the Advanced popups. Row labels are
+        # shortened - the original wording moves to tooltips.
+        _take_widget(self.night_view_check)
+        self.night_view_check.setToolTip(self.night_view_check.text())
+        self.night_view_check.setText("Day && night")
+        night_side_box.deleteLater()
+        _take_widget(self.clouds_check)
+        self.clouds_check.setToolTip(self.clouds_check.text())
+        self.clouds_check.setText("Live clouds")
+        _take_widget(self.hurricanes_check)
+        self.hurricanes_check.setToolTip(self.hurricanes_check.text())
+        self.hurricanes_check.setText("Hurricanes")
+        _take_widget(self.earthquakes_check)
+        self.earthquakes_check.setToolTip(self.earthquakes_check.text())
+        self.earthquakes_check.setText("Earthquakes")
+
+        # ---- Fork panels ----------------------------------------------
+        self.projection_tab = ProjectionTab(self.settings, self._fork_changed)
+        self.location_panel = LocationPanel(self.settings, self._fork_changed)
+        self.sky_panel = SkyPanel(self.settings, self._fork_changed)
+        self.moon_panel = MoonPanel(self.settings, self._fork_changed)
+        self.night_extras_panel = NightExtrasPanel(self.settings, self._fork_changed)
+        self.performance_panel = PerformancePanel(self.settings, self._fork_changed)
+
+        # ---- Advanced popup dialogs -----------------------------------
+        self._daynight_dialog = self._make_dialog(
+            "Day & Night - Advanced", twilight_box, darkness_box,
+            self.night_extras_panel)
+        self._clouds_dialog = self._make_dialog(
+            "Clouds - Advanced", clouds_box)
+        self._hazards_dialog = self._make_dialog(
+            "Hazards - Advanced", hazards_box)
+        self._weather_dialog = self._make_dialog(
+            "City weather - Advanced", temp_box)
+        self._sky_dialog = self._make_dialog(
+            "Sky - Advanced", self.sky_panel)
+        self._moon_dialog = self._make_dialog(
+            "Moon - Advanced", self.moon_panel)
+
+        # Manage Maps: upstream's map list/import/delete page plus the
+        # fork's built-in imagery downloader.
+        self.map_download_box = MapDownloadBox(self._on_fork_maps_downloaded)
+        maps_page.layout().insertWidget(
+            maps_page.layout().count(), self.map_download_box)
+        self._maps_dialog = self._make_dialog("Manage Maps", maps_page)
+
+        # Manage Cities: upstream's full cities page.
+        self._cities_dialog = self._make_dialog("Manage Cities", cities_page)
+
+        # ---- General tab: upstream page + fork extras -----------------
+        gen_layout = general_page.layout()
+        insert_at = max(0, gen_layout.count() - 1)  # before the stretch
+
+        graphics_box = QGroupBox("Graphics quality")
+        graphics_row = QHBoxLayout(graphics_box)
+        graphics_label = QLabel(
+            "Anti-aliasing (supersampling), per-step processing methods, "
+            "output format, and a pipeline benchmark:")
+        graphics_label.setWordWrap(True)
+        graphics_label.setStyleSheet("color:#888;")
+        graphics_row.addWidget(graphics_label, stretch=1)
+        graphics_btn = QPushButton("Advanced Graphics…")
+        graphics_btn.clicked.connect(self._open_advanced_graphics)
+        graphics_row.addWidget(graphics_btn)
+
+        ui_box = QGroupBox("Settings window layout")
+        ui_row = QHBoxLayout(ui_box)
+        ui_row.addWidget(QLabel("Layout:"))
+        self.ui_layout_combo = QComboBox()
+        self.ui_layout_combo.addItem("EarthWall fork (reorganized tabs)", "fork")
+        self.ui_layout_combo.addItem("Upstream original", "classic")
+        self.ui_layout_combo.setToolTip(
+            "\"Upstream original\" shows the settings window exactly as "
+            "the upstream project ships it (fork-only options keep their "
+            "saved values but have no controls there). You can also "
+            "launch it once with: python -m earthwall.gui --classic")
+        self.ui_layout_combo.currentIndexChanged.connect(
+            self._on_ui_layout_changed)
+        ui_row.addWidget(self.ui_layout_combo, stretch=1)
+        self.ui_layout_note = QLabel("")
+        self.ui_layout_note.setStyleSheet("color:#888;")
+        ui_row.addWidget(self.ui_layout_note)
+
+        for w in (self.performance_panel, graphics_box, ui_box):
+            gen_layout.insertWidget(insert_at, w)
+            insert_at += 1
+
+        # ---- Maps & Layers tab ----------------------------------------
+        ml_page = QWidget()
+        ml_layout = QVBoxLayout(ml_page)
+
+        map_box = QGroupBox("World map")
+        map_row = QHBoxLayout(map_box)
+        map_row.addWidget(QLabel("Render:"))
+        self.map_combo = QComboBox()
+        self.map_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.map_combo.currentIndexChanged.connect(self._on_map_combo_changed)
+        map_row.addWidget(self.map_combo, stretch=1)
+        manage_maps_btn = QPushButton("Manage Maps…")
+        manage_maps_btn.setToolTip(
+            "Import your own day/night image pair, delete imported maps, "
+            "or download the extra built-in imagery.")
+        manage_maps_btn.clicked.connect(
+            lambda _=False: self._maps_dialog.exec())
+        map_row.addWidget(manage_maps_btn)
+        ml_layout.addWidget(map_box)
+
+        layers_box = QGroupBox("Layers")
+        grid = QGridLayout(layers_box)
+        grid.setColumnStretch(1, 1)
+        self._layer_status: dict[str, QLabel] = {}
+
+        def add_layer_row(row: int, toggles: list[QWidget], key: str,
+                          dialog: QDialog, name: str | None = None) -> None:
+            cell = QHBoxLayout()
+            if name is not None:
+                label = QLabel(name)
+                label.setStyleSheet("font-weight: bold;")
+                cell.addWidget(label)
+            for t in toggles:
+                cell.addWidget(t)
+            cell.addStretch()
+            grid.addLayout(cell, row, 0)
+            status = QLabel("")
+            status.setStyleSheet("color:#888;")
+            self._layer_status[key] = status
+            grid.addWidget(status, row, 1)
+            btn = QPushButton("Advanced…")
+            btn.clicked.connect(lambda _=False, d=dialog: (
+                d.exec(), self._refresh_layer_status()))
+            grid.addWidget(btn, row, 2)
+
+        add_layer_row(0, [self.night_view_check], "daynight",
+                      self._daynight_dialog)
+        add_layer_row(1, [self.clouds_check], "clouds", self._clouds_dialog)
+        add_layer_row(2, [self.hurricanes_check, self.earthquakes_check],
+                      "hazards", self._hazards_dialog)
+        add_layer_row(3, [], "weather", self._weather_dialog,
+                      name="City weather")
+        add_layer_row(4, [], "sky", self._sky_dialog, name="Sky")
+        add_layer_row(5, [], "moon", self._moon_dialog, name="Moon")
+        ml_layout.addWidget(layers_box)
+        ml_layout.addStretch()
+
+        # ---- Location tab ---------------------------------------------
+        loc_page = QWidget()
+        loc_layout = QVBoxLayout(loc_page)
+        loc_layout.addWidget(self.location_panel)
+        cities_box = QGroupBox("Cities")
+        cities_row = QHBoxLayout(cities_box)
+        self.cities_summary = QLabel("")
+        cities_row.addWidget(self.cities_summary, stretch=1)
+        manage_cities_btn = QPushButton("Manage Cities…")
+        manage_cities_btn.clicked.connect(lambda: (
+            self._cities_dialog.exec(), self._refresh_city_summary()))
+        cities_row.addWidget(manage_cities_btn)
+        loc_layout.addWidget(cities_box)
+        loc_layout.addStretch()
+
+        # ---- Assemble the five tabs -----------------------------------
+        tabs.addTab(self._make_scrollable(general_page), "General")
+        tabs.addTab(self._make_scrollable(ml_page), "Maps && Layers")
+        tabs.addTab(self._make_scrollable(self.projection_tab), "Projection")
+        tabs.addTab(self._make_scrollable(loc_page), "Location")
+        tabs.addTab(self._make_scrollable(displays_page), "Display")
+
+    def _make_dialog(self, title: str, *widgets: QWidget) -> QDialog:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"EarthWall - {title}")
+        layout = QVBoxLayout(dlg)
+        for w in widgets:
+            layout.addWidget(w)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        return dlg
+
+    # ------------------------------------------------------- fork wiring
+    def _fork_changed(self) -> None:
+        """Change handler for every fork panel. Panels write their own
+        settings keys first; here we sync upstream's (hidden) longitude
+        widgets - both UIs edit settings["center_lon"] and upstream's
+        _on_settings_changed writes its own widgets' values back - then
+        run the normal changed path."""
+        lon = int(round(self.settings.get("center_lon", 0.0)))
+        for w in (self.center_lon_spin, self.center_lon_slider):
+            w.blockSignals(True)
+            w.setValue(lon)
+            w.blockSignals(False)
+        if hasattr(self, "longitude_view_slider"):
+            self.longitude_view_slider.blockSignals(True)
+            self.longitude_view_slider.setValue(lon)
+            self.longitude_view_slider.blockSignals(False)
+        # Cross-panel dependencies (e.g. atmosphere glow needs the globe
+        # projection; view_<body> tracking freezes the distance control).
+        for panel in (self.projection_tab, self.location_panel,
+                      self.sky_panel, self.moon_panel):
+            panel.update_dependent()
+        self._on_settings_changed()
+
+    def _open_advanced_graphics(self) -> None:
+        from .gui_benchmark import AdvancedGraphicsDialog
+
+        def sync() -> None:
+            settings_module.save_settings(self.settings)
+            self._schedule_preview_update()
+        AdvancedGraphicsDialog(self, self.settings, self.cities, sync).exec()
+
+    def _on_ui_layout_changed(self, *_a) -> None:
+        if self._initializing:
+            return
+        self.settings["ui_layout"] = self.ui_layout_combo.currentData()
+        settings_module.save_settings(self.settings)
+        self.ui_layout_note.setText(
+            "Takes effect next launch" if
+            self.settings["ui_layout"] == "classic" else "")
+
+    def _on_fork_maps_downloaded(self) -> None:
+        self._refresh_map_list()
+        self.location_panel.refresh_map_image()
+        self._schedule_preview_update()
+
+    def _on_map_combo_changed(self, *_a) -> None:
+        if self._initializing:
+            return
+        map_id = self.map_combo.currentData()
+        if not map_id:
+            return
+        # Drive upstream's list selection so its handler does the real
+        # work (settings write, delete-button state, preview refresh).
+        for i in range(self.map_list.count()):
+            item = self.map_list.item(i)
+            if item.data(Qt.UserRole) == map_id:
+                self.map_list.setCurrentItem(item)
+                break
+
+    # ------------------------------------------------- upstream overrides
+    def _refresh_map_list(self) -> None:
+        super()._refresh_map_list()
+        if not hasattr(self, "map_combo"):
+            return
+        self.map_combo.blockSignals(True)
+        self.map_combo.clear()
+        for map_id, info in maps_module.list_map_sets().items():
+            self.map_combo.addItem(info.get("name", map_id), userData=map_id)
+        idx = self.map_combo.findData(self.settings.get("map_set"))
+        self.map_combo.setCurrentIndex(max(0, idx))
+        self.map_combo.blockSignals(False)
+        if hasattr(self, "map_download_box"):
+            self.map_download_box.refresh_status()
+
+    def _on_map_selected(self, current, _prev) -> None:
+        super()._on_map_selected(current, _prev)
+        if current is not None and hasattr(self, "map_combo"):
+            self.map_combo.blockSignals(True)
+            idx = self.map_combo.findData(current.data(Qt.UserRole))
+            self.map_combo.setCurrentIndex(max(0, idx))
+            self.map_combo.blockSignals(False)
+            self.location_panel.refresh_map_image()
+
+    def _refresh_city_table(self) -> None:
+        super()._refresh_city_table()
+        if hasattr(self, "cities_summary"):
+            self._refresh_city_summary()
+
+    def _refresh_city_summary(self) -> None:
+        n = len(self.cities)
+        weather_n = sum(1 for c in self.cities if c.get("show_weather"))
+        text = f"{n} city marker{'s' if n != 1 else ''}"
+        if weather_n:
+            text += f" ({weather_n} with weather)"
+        self.cities_summary.setText(text)
+
+    def _load_settings_into_ui(self) -> None:
+        super()._load_settings_into_ui()
+        for panel in (self.projection_tab, self.location_panel,
+                      self.sky_panel, self.moon_panel,
+                      self.night_extras_panel, self.performance_panel):
+            panel.load_from_settings()
+        self.ui_layout_combo.blockSignals(True)
+        idx = self.ui_layout_combo.findData(
+            self.settings.get("ui_layout", "fork"))
+        self.ui_layout_combo.setCurrentIndex(max(0, idx))
+        self.ui_layout_combo.blockSignals(False)
+        self._refresh_layer_status()
+        self._refresh_city_summary()
+
+    def _on_settings_changed(self, *_args) -> None:
+        super()._on_settings_changed(*_args)
+        if not self._initializing and hasattr(self, "_layer_status"):
+            self._refresh_layer_status()
+
+    def _refresh_layer_status(self) -> None:
+        s = self.settings
+        if s.get("night_view", True):
+            self._layer_status["daynight"].setText(
+                f"twilight {int(s.get('twilight_width_deg', 7))}°, "
+                f"darkness {int(s.get('night_darkness', 0.85) * 100)}%")
+        else:
+            self._layer_status["daynight"].setText("off - full daylight map")
+
+        if s.get("live_clouds"):
+            age = clouds_module.cloud_data_age_seconds()
+            if age is None:
+                text = "on - not downloaded yet"
+            elif age < 3600:
+                text = f"on - data {int(age // 60)} min old"
+            else:
+                text = f"on - data {age / 3600:.1f} h old"
+            self._layer_status["clouds"].setText(text)
+        else:
+            self._layer_status["clouds"].setText("off")
+
+        parts = []
+        if s.get("show_hurricanes"):
+            parts.append("storms on")
+        if s.get("show_earthquakes"):
+            parts.append(f"quakes M{s.get('earthquake_min_mag', 4.5):g}+ "
+                         f"past {s.get('earthquake_period', 'week')}")
+        self._layer_status["hazards"].setText(
+            ", ".join(parts) if parts else "off")
+
+        weather_n = sum(1 for c in self.cities if c.get("show_weather"))
+        units = s.get("temp_units", "C")
+        self._layer_status["weather"].setText(
+            f"shown for {weather_n} of {len(self.cities)} cities (°{units})"
+            if weather_n else "off - enable per city")
+
+        self._layer_status["sky"].setText(self.sky_panel.summary())
+        self._layer_status["moon"].setText(self.moon_panel.summary())
+
+    def _on_display_power(self, on: bool) -> None:
+        if on and self._update_pending:
+            # Give the desktop a moment to settle after wake, then catch
+            # up right away instead of waiting for the next timer tick.
+            self._update_pending = False
+            QTimer.singleShot(1500, self.trigger_update)
+
+    def _render_thread_priority(self):
+        if self.settings.get("render_priority", "low") == "low":
+            return QThread.LowestPriority
+        return QThread.InheritPriority
+
+    def trigger_update(self, *_qt_args) -> None:
+        """Upstream's trigger_update plus the fork's display-off pause,
+        paced auto-rendering, and render thread priority."""
+        if self._worker is not None and self._worker.isRunning():
+            return  # a render is already in flight, skip this tick
+        manual = getattr(self, "_manual_update", False)
+        if self.settings.get("pause_on_fullscreen") and not manual:
+            try:
+                from .fullscreen import is_fullscreen_window_active
+                if is_fullscreen_window_active():
+                    self.status_label.setText(
+                        "Update skipped - fullscreen app is active")
+                    return
+            except Exception:
+                pass  # detection failure = fall through to normal render
+        watcher = getattr(self, "_power_watcher", None)
+        if (self.settings.get("pause_when_display_off", True) and not manual
+                and watcher is not None and not watcher.display_on):
+            self._update_pending = True
+            self.status_label.setText("Update waiting - display is off")
+            return
+        width, height = self._current_resolution()
+        output_path = pick_next_wallpaper_path(WALLPAPER_BASE)
+        self.status_label.setText("Rendering…")
+        self._worker = RenderWorker(
+            dict(self.settings), list(self.cities), str(output_path),
+            width, height, apply_wallpaper=True,
+            monitor_layout=self._render_layout(),
+            paced=not manual,
+        )
+        self._worker.finished_ok.connect(self._on_render_done)
+        self._worker.finished_err.connect(self._on_render_error)
+        self._worker.finished.connect(self._worker.deleteLater)
+        self._worker.finished.connect(self._clear_worker_ref)
+        self._worker.start(self._render_thread_priority())
+        self._update_busy_indicator()
+
+    def trigger_preview_update(self) -> None:
+        """Upstream's preview render, started at the fork's configured
+        thread priority."""
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            self._preview_debounce.start(PREVIEW_DEBOUNCE_MS)
+            return
+        pw, ph = self._preview_render_size()
+        self._preview_worker = RenderWorker(
+            dict(self.settings), list(self.cities), str(PREVIEW_OUTPUT),
+            pw, ph, apply_wallpaper=False,
+            monitor_layout=self._render_layout(),
+            is_preview=True,
+        )
+        self._preview_worker.finished_ok.connect(self._on_preview_render_done)
+        self._preview_worker.finished_err.connect(self._on_render_error)
+        self._preview_worker.finished.connect(self._preview_worker.deleteLater)
+        self._preview_worker.finished.connect(self._clear_preview_worker_ref)
+        self._preview_worker.start(self._render_thread_priority())
+        self._update_busy_indicator()

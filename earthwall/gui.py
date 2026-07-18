@@ -93,7 +93,17 @@ def main() -> None:
     )
     tray_icon = QIcon(str(TRAY_ICON_PATH)) if TRAY_ICON_PATH.exists() else icon
 
-    window = MainWindow()
+    # Two settings-window layouts: the fork's reorganized tabs (default)
+    # or upstream's original window, chosen via settings["ui_layout"] or
+    # forced for one launch with --classic.
+    from . import settings as settings_module
+    use_classic = ("--classic" in sys.argv
+                   or settings_module.load_settings().get("ui_layout") == "classic")
+    if use_classic:
+        window = MainWindow()
+    else:
+        from .gui_settings_window import SettingsWindow
+        window = SettingsWindow()
     window.setWindowIcon(icon)
 
     tray = QSystemTrayIcon(tray_icon)

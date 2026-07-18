@@ -1,22 +1,32 @@
 """
-The fork's extra settings tabs, kept out of gui_main_window.py on purpose:
-each tab is a self-contained widget that reads/writes the shared settings
-dict directly and reports changes through a single callback, so the main
-window only needs a handful of lines to host them. That keeps the diff
-against upstream's gui_main_window.py small and future merges painless.
+The fork's settings panels, kept out of the window modules on purpose:
+each panel is a self-contained widget that reads/writes the shared
+settings dict directly and reports changes through a single callback, so
+the hosting window only needs a handful of lines to place them. That
+keeps the fork's UI code separate from upstream's gui_main_window.py.
 
-- ViewTab:     projection, zoom, fill, globe view distance, and the view
-               center (fixed point / follow sun-moon-storm / rotating /
-               view-from-planet), with a click-to-pick mini map.
-- EffectsTab:  star field, twilight + atmosphere glow, night-side tuning,
-               moon phase icon, moonlight, sun/moon ground markers.
-- GraphicsTab: render CPU priority, paced auto-rendering, display-off
-               pause, and the Advanced Graphics benchmark dialog.
+Panels (matching the reorganized 5-tab window in gui_settings_window.py):
+
+- ProjectionTab:    projection, zoom, fill, globe view distance,
+                    background colour - the whole Projection tab.
+- LocationPanel:    the view center - tracking modes (follow sun / moon /
+                    storm / planet, rotating), latitude mode, and the
+                    click-to-pick mini map with lon/lat sliders/presets.
+- SkyPanel:         star field, twilight glow, atmosphere glow, sun
+                    ground marker (the Sky layer's Advanced popup).
+- MoonPanel:        moon phase icon, moonlight, moon ground marker (the
+                    Moon layer's Advanced popup).
+- NightExtrasPanel: fork additions to the Day/Night layer popup (city
+                    light brightness, night-side cloud darkening).
+- PerformancePanel: render CPU priority, paced auto-rendering,
+                    display-off pause (hosted on the General tab).
 
 Every control writes its settings key immediately and then calls
-`on_change()` - the main window's normal settings-changed handler - which
-persists the dict and schedules preview/wallpaper refreshes exactly as it
-does for its own widgets.
+`on_change()` - the hosting window's normal settings-changed handler -
+which persists the dict and schedules preview/wallpaper refreshes.
+Cross-panel dependencies (e.g. atmosphere glow only applies to the globe
+projection) are resolved by reading the shared settings dict, never
+another panel's widgets, so panels stay independent.
 """
 from __future__ import annotations
 
@@ -53,7 +63,7 @@ _VIEWPOINT_MODES = tuple(f"view_{b}" for b in planets_module.BODIES)
 GLOBE_DISTANCE_PRESETS = projections_module.GLOBE_DISTANCE_PRESETS
 
 
-class _SettingsTab(QWidget):
+class _SettingsPanel(QWidget):
     """Shared plumbing: a `_loading` guard so populating widgets from
     settings never echoes back into the settings dict."""
 
@@ -76,7 +86,7 @@ class _SettingsTab(QWidget):
     def load_from_settings(self) -> None: ...
 
 
-class ViewTab(_SettingsTab):
+class ProjectionTab(_SettingsPanel):
     def __init__(self, settings: dict, on_change: Callable[[], None]):
         super().__init__(settings, on_change)
         layout = QVBoxLayout(self)
@@ -106,7 +116,7 @@ class ViewTab(_SettingsTab):
                                   int(projections_module.ZOOM_MAX * 100))
         self.zoom_slider.setToolTip(
             "Works with every projection: zooms in around the view center "
-            "below. On the globe it moves the camera closer.")
+            "(Location tab). On the globe it moves the camera closer.")
         self.zoom_slider.valueChanged.connect(self._on_zoom_moved)
         zoom_row.addWidget(self.zoom_slider, stretch=1)
         self.zoom_value_label = QLabel("1.0x")
@@ -159,6 +169,82 @@ class ViewTab(_SettingsTab):
         dist_row.addWidget(self.globe_distance_spin)
         proj_layout.addLayout(dist_row)
         layout.addWidget(proj_box)
+        layout.addStretch()
+
+    def _on_zoom_moved(self, *_a) -> None:
+        self.zoom_value_label.setText(f"{self.zoom_slider.value() / 100:.1f}x")
+        self._changed()
+
+    def _pick_background(self) -> None:
+        current = QColor(*self.settings.get("background_color", [0, 0, 0]))
+        color = QColorDialog.getColor(current, self, "Background colour")
+        if color.isValid():
+            self.settings["background_color"] = [
+                color.red(), color.green(), color.blue()]
+            self._update_background_swatch()
+            self._on_change()
+
+    def _update_background_swatch(self) -> None:
+        r, g, b = self.settings.get("background_color", [0, 0, 0])
+        self.background_btn.setStyleSheet(
+            f"background-color: rgb({r},{g},{b}); border: 1px solid #888;")
+
+    def _write_settings(self) -> None:
+        s = self.settings
+        s["projection"] = self.projection_combo.currentData()
+        s["view_zoom"] = self.zoom_slider.value() / 100
+        s["view_fill"] = self.fill_check.isChecked()
+        s["view_fill_poles"] = self.fill_poles_check.isChecked()
+        dist = self.globe_distance_combo.currentData()
+        s["globe_view_distance_km"] = (
+            float(self.globe_distance_spin.value()) if dist == "custom"
+            else float(dist))
+
+    def load_from_settings(self) -> None:
+        s = self.settings
+        self._loading = True
+        try:
+            idx = self.projection_combo.findData(
+                s.get("projection", "equirectangular"))
+            self.projection_combo.setCurrentIndex(max(0, idx))
+            self.zoom_slider.setValue(int(s.get("view_zoom", 1.0) * 100))
+            self.zoom_value_label.setText(
+                f"{self.zoom_slider.value() / 100:.1f}x")
+            self.fill_check.setChecked(bool(s.get("view_fill", False)))
+            self.fill_poles_check.setChecked(bool(s.get("view_fill_poles", True)))
+
+            dist_km = float(s.get("globe_view_distance_km", 0.0))
+            idx = self.globe_distance_combo.findData(dist_km)
+            if idx >= 0:
+                self.globe_distance_combo.setCurrentIndex(idx)
+            else:
+                custom_idx = self.globe_distance_combo.findData("custom")
+                self.globe_distance_combo.setCurrentIndex(max(0, custom_idx))
+            self.globe_distance_spin.setValue(dist_km)
+            self._update_background_swatch()
+        finally:
+            self._loading = False
+        self.update_dependent()
+
+    def update_dependent(self) -> None:
+        self.fill_poles_check.setEnabled(self.fill_check.isChecked())
+        is_globe = self.projection_combo.currentData() in (
+            "globe", "globe_antipode")
+        # view_<body> tracking (Location tab) supplies its own distance.
+        is_auto_viewpoint = self.settings.get("center_mode") in _VIEWPOINT_MODES
+        self.globe_distance_combo.setEnabled(is_globe and not is_auto_viewpoint)
+        self.globe_distance_spin.setEnabled(
+            is_globe and not is_auto_viewpoint
+            and self.globe_distance_combo.currentData() == "custom")
+
+
+class LocationPanel(_SettingsPanel):
+    """View-center controls: what the camera follows, and the fixed pick
+    point. City management is hosted separately by the window."""
+
+    def __init__(self, settings: dict, on_change: Callable[[], None]):
+        super().__init__(settings, on_change)
+        layout = QVBoxLayout(self)
 
         center_box = QGroupBox("View center")
         center_layout = QVBoxLayout(center_box)
@@ -276,12 +362,6 @@ class ViewTab(_SettingsTab):
         center_layout.addLayout(presets_row)
 
         layout.addWidget(center_box)
-        layout.addStretch()
-
-    # ---------------------------------------------------------- handlers
-    def _on_zoom_moved(self, *_a) -> None:
-        self.zoom_value_label.setText(f"{self.zoom_slider.value() / 100:.1f}x")
-        self._changed()
 
     def _on_coord_changed(self, *_a) -> None:
         self.map_pick.set_center(self.center_lon_spin.value(),
@@ -300,31 +380,8 @@ class ViewTab(_SettingsTab):
         if lat is not None:
             self.center_lat_spin.setValue(lat)
 
-    def _pick_background(self) -> None:
-        current = QColor(*self.settings.get("background_color", [0, 0, 0]))
-        color = QColorDialog.getColor(current, self, "Background colour")
-        if color.isValid():
-            self.settings["background_color"] = [
-                color.red(), color.green(), color.blue()]
-            self._update_background_swatch()
-            self._on_change()
-
-    def _update_background_swatch(self) -> None:
-        r, g, b = self.settings.get("background_color", [0, 0, 0])
-        self.background_btn.setStyleSheet(
-            f"background-color: rgb({r},{g},{b}); border: 1px solid #888;")
-
-    # ------------------------------------------------------------- sync
     def _write_settings(self) -> None:
         s = self.settings
-        s["projection"] = self.projection_combo.currentData()
-        s["view_zoom"] = self.zoom_slider.value() / 100
-        s["view_fill"] = self.fill_check.isChecked()
-        s["view_fill_poles"] = self.fill_poles_check.isChecked()
-        dist = self.globe_distance_combo.currentData()
-        s["globe_view_distance_km"] = (
-            float(self.globe_distance_spin.value()) if dist == "custom"
-            else float(dist))
         s["center_mode"] = self.center_mode_combo.currentData()
         s["rotation_speed_deg_per_min"] = self.rotation_speed_spin.value()
         s["center_lat_mode"] = self.lat_mode_combo.currentData()
@@ -337,31 +394,15 @@ class ViewTab(_SettingsTab):
         self._loading = True
         try:
             for combo, key, default in [
-                (self.projection_combo, "projection", "equirectangular"),
                 (self.center_mode_combo, "center_mode", "fixed"),
                 (self.lat_mode_combo, "center_lat_mode", "object"),
             ]:
                 idx = combo.findData(s.get(key, default))
                 combo.setCurrentIndex(max(0, idx))
-            self.zoom_slider.setValue(int(s.get("view_zoom", 1.0) * 100))
-            self.zoom_value_label.setText(
-                f"{self.zoom_slider.value() / 100:.1f}x")
-            self.fill_check.setChecked(bool(s.get("view_fill", False)))
-            self.fill_poles_check.setChecked(bool(s.get("view_fill_poles", True)))
             self.straight_equator_check.setChecked(
                 bool(s.get("center_straight_equator", False)))
             self.rotation_speed_spin.setValue(
                 float(s.get("rotation_speed_deg_per_min", 1.0)))
-
-            dist_km = float(s.get("globe_view_distance_km", 0.0))
-            idx = self.globe_distance_combo.findData(dist_km)
-            if idx >= 0:
-                self.globe_distance_combo.setCurrentIndex(idx)
-            else:
-                custom_idx = self.globe_distance_combo.findData("custom")
-                self.globe_distance_combo.setCurrentIndex(max(0, custom_idx))
-            self.globe_distance_spin.setValue(dist_km)
-
             lon = int(round(s.get("center_lon", 0.0)))
             lat = int(round(s.get("center_lat", 0.0)))
             self.center_lon_spin.setValue(lon)
@@ -370,7 +411,6 @@ class ViewTab(_SettingsTab):
             self.center_lat_slider.setValue(lat)
             self.map_pick.set_center(lon, lat)
             self.refresh_map_image()
-            self._update_background_swatch()
         finally:
             self._loading = False
         self.update_dependent()
@@ -403,19 +443,12 @@ class ViewTab(_SettingsTab):
         self.rotation_speed_label.setEnabled(rotating)
         self.rotation_speed_spin.setEnabled(rotating)
 
-        self.fill_poles_check.setEnabled(self.fill_check.isChecked())
-
-        is_globe = self.projection_combo.currentData() in (
-            "globe", "globe_antipode")
-        is_auto_viewpoint = mode in _VIEWPOINT_MODES
-        self.globe_distance_combo.setEnabled(is_globe and not is_auto_viewpoint)
-        self.globe_distance_spin.setEnabled(
-            is_globe and not is_auto_viewpoint
-            and self.globe_distance_combo.currentData() == "custom")
-        if is_auto_viewpoint:
+        if mode in _VIEWPOINT_MODES:
             body = mode[len("view_"):]
             lat, lon, dist_km = planets_module.viewpoint(body)
             au = dist_km / planets_module.AU_KM
+            is_globe = self.settings.get("projection") in (
+                "globe", "globe_antipode")
             self.viewpoint_info_label.setText(
                 f"Tracking {planets_module.DISPLAY_NAMES[body]} live: "
                 f"sub-point {abs(lat):.1f}°{'N' if lat >= 0 else 'S'} "
@@ -429,7 +462,9 @@ class ViewTab(_SettingsTab):
             self.viewpoint_info_label.setText("")
 
 
-class EffectsTab(_SettingsTab):
+class SkyPanel(_SettingsPanel):
+    """The Sky layer's Advanced popup: stars, glows, sun marker."""
+
     def __init__(self, settings: dict, on_change: Callable[[], None]):
         super().__init__(settings, on_change)
         layout = QVBoxLayout(self)
@@ -467,58 +502,13 @@ class EffectsTab(_SettingsTab):
                          self.atmosphere_intensity_slider)
         layout.addWidget(glow_box)
 
-        night_box = QGroupBox("Night side")
-        night_form = QFormLayout(night_box)
-        self.night_cloud_darken_slider = QSlider(Qt.Horizontal)
-        self.night_cloud_darken_slider.setRange(0, 100)
-        self.night_cloud_darken_slider.setToolTip(
-            "Clouds on the night side are dimmed by this much so they read "
-            "as shadowed rather than floating bright over a dark map.")
-        self.night_cloud_darken_slider.valueChanged.connect(self._changed)
-        night_form.addRow("Darken clouds at night:", self.night_cloud_darken_slider)
-        self.night_light_slider = QSlider(Qt.Horizontal)
-        self.night_light_slider.setRange(10, 100)  # 0.1x - 1.0x
-        self.night_light_slider.setToolTip(
-            "Scales the city-lights layer before the night-darkness "
-            "processing (Map View tab) is applied.")
-        self.night_light_slider.valueChanged.connect(self._changed)
-        night_form.addRow("City light brightness:", self.night_light_slider)
-        layout.addWidget(night_box)
-
-        moon_box = QGroupBox("Moon")
-        moon_form = QFormLayout(moon_box)
-        self.moon_check = QCheckBox(
-            "Show the current moon phase in a corner of the wallpaper")
-        self.moon_check.toggled.connect(self._changed)
-        moon_form.addRow(self.moon_check)
-        self.moon_pos_combo = QComboBox()
-        for label, pos in [("Top right", "top_right"), ("Top left", "top_left"),
-                            ("Bottom right", "bottom_right"),
-                            ("Bottom left", "bottom_left")]:
-            self.moon_pos_combo.addItem(label, userData=pos)
-        self.moon_pos_combo.currentIndexChanged.connect(self._changed)
-        moon_form.addRow("Corner:", self.moon_pos_combo)
-        self.moon_glow_slider = QSlider(Qt.Horizontal)
-        self.moon_glow_slider.setRange(0, 200)  # 0x - 2.0x
-        self.moon_glow_slider.setToolTip(
-            "Lights the part of the night side the Moon is currently "
-            "shining on (0 = off).")
-        self.moon_glow_slider.valueChanged.connect(self._changed)
-        moon_form.addRow("Moonlight on the night side:", self.moon_glow_slider)
-        layout.addWidget(moon_box)
-
-        markers_box = QGroupBox("Sky ground markers")
-        markers_layout = QVBoxLayout(markers_box)
+        marker_box = QGroupBox("Sun ground marker")
+        marker_layout = QVBoxLayout(marker_box)
         self.sun_marker_check = QCheckBox(
             "Show an icon directly below the sun (subsolar point)")
         self.sun_marker_check.toggled.connect(self._changed)
-        markers_layout.addWidget(self.sun_marker_check)
-        self.moon_marker_check = QCheckBox(
-            "Show an icon directly below the moon (sublunar point)")
-        self.moon_marker_check.toggled.connect(self._changed)
-        markers_layout.addWidget(self.moon_marker_check)
-        layout.addWidget(markers_box)
-
+        marker_layout.addWidget(self.sun_marker_check)
+        layout.addWidget(marker_box)
         layout.addStretch()
 
     def _write_settings(self) -> None:
@@ -528,13 +518,7 @@ class EffectsTab(_SettingsTab):
         s["twilight_glow"] = self.glow_check.isChecked()
         s["atmosphere_glow"] = self.atmosphere_check.isChecked()
         s["atmosphere_glow_intensity"] = self.atmosphere_intensity_slider.value() / 100
-        s["night_cloud_darken"] = self.night_cloud_darken_slider.value() / 100
-        s["night_light_brightness"] = self.night_light_slider.value() / 100
-        s["show_moon_phase"] = self.moon_check.isChecked()
-        s["moon_position"] = self.moon_pos_combo.currentData()
-        s["moon_glow_intensity"] = self.moon_glow_slider.value() / 100
         s["show_sun_marker"] = self.sun_marker_check.isChecked()
-        s["show_moon_marker"] = self.moon_marker_check.isChecked()
 
     def load_from_settings(self) -> None:
         s = self.settings
@@ -547,17 +531,7 @@ class EffectsTab(_SettingsTab):
             self.atmosphere_check.setChecked(bool(s.get("atmosphere_glow", False)))
             self.atmosphere_intensity_slider.setValue(
                 int(s.get("atmosphere_glow_intensity", 1.0) * 100))
-            self.night_cloud_darken_slider.setValue(
-                int(s.get("night_cloud_darken", 0.55) * 100))
-            self.night_light_slider.setValue(
-                int(s.get("night_light_brightness", 1.0) * 100))
-            self.moon_check.setChecked(bool(s.get("show_moon_phase", False)))
-            idx = self.moon_pos_combo.findData(s.get("moon_position", "top_right"))
-            self.moon_pos_combo.setCurrentIndex(max(0, idx))
-            self.moon_glow_slider.setValue(
-                int(s.get("moon_glow_intensity", 0.0) * 100))
             self.sun_marker_check.setChecked(bool(s.get("show_sun_marker", False)))
-            self.moon_marker_check.setChecked(bool(s.get("show_moon_marker", False)))
         finally:
             self._loading = False
         self.update_dependent()
@@ -571,17 +545,151 @@ class EffectsTab(_SettingsTab):
                        self.atmosphere_intensity_slider):
             widget.setEnabled(atmosphere_on)
 
+    def summary(self) -> str:
+        parts = []
+        if self.settings.get("show_stars"):
+            parts.append("stars")
+        if self.settings.get("twilight_glow"):
+            parts.append("twilight glow")
+        if self.settings.get("atmosphere_glow"):
+            parts.append("atmosphere")
+        if self.settings.get("show_sun_marker"):
+            parts.append("sun marker")
+        return ", ".join(parts) if parts else "off"
 
-class GraphicsTab(_SettingsTab):
-    def __init__(self, settings: dict, on_change: Callable[[], None],
-                 get_cities: Callable[[], list], sync_after_dialog: Callable[[], None]):
+
+class MoonPanel(_SettingsPanel):
+    """The Moon layer's Advanced popup: phase icon, moonlight, marker."""
+
+    def __init__(self, settings: dict, on_change: Callable[[], None]):
         super().__init__(settings, on_change)
-        self._get_cities = get_cities
-        self._sync_after_dialog = sync_after_dialog
         layout = QVBoxLayout(self)
 
-        perf_box = QGroupBox("Render scheduling")
-        perf_form = QFormLayout(perf_box)
+        moon_box = QGroupBox("Moon phase icon")
+        moon_form = QFormLayout(moon_box)
+        self.moon_check = QCheckBox(
+            "Show the current moon phase in a corner of the wallpaper")
+        self.moon_check.toggled.connect(self._changed)
+        moon_form.addRow(self.moon_check)
+        self.moon_pos_combo = QComboBox()
+        for label, pos in [("Top right", "top_right"), ("Top left", "top_left"),
+                            ("Bottom right", "bottom_right"),
+                            ("Bottom left", "bottom_left")]:
+            self.moon_pos_combo.addItem(label, userData=pos)
+        self.moon_pos_combo.currentIndexChanged.connect(self._changed)
+        moon_form.addRow("Corner:", self.moon_pos_combo)
+        layout.addWidget(moon_box)
+
+        glow_box = QGroupBox("Moonlight on the night side")
+        glow_form = QFormLayout(glow_box)
+        glow_form.addRow(QLabel(
+            "Lights the part of the night side the Moon is currently "
+            "shining on (0 = off)."))
+        self.moon_glow_slider = QSlider(Qt.Horizontal)
+        self.moon_glow_slider.setRange(0, 200)  # 0x - 2.0x
+        self.moon_glow_slider.valueChanged.connect(self._changed)
+        glow_form.addRow("Glow amount:", self.moon_glow_slider)
+        layout.addWidget(glow_box)
+
+        marker_box = QGroupBox("Moon ground marker")
+        marker_layout = QVBoxLayout(marker_box)
+        self.moon_marker_check = QCheckBox(
+            "Show an icon directly below the moon (sublunar point)")
+        self.moon_marker_check.toggled.connect(self._changed)
+        marker_layout.addWidget(self.moon_marker_check)
+        layout.addWidget(marker_box)
+        layout.addStretch()
+
+    def _write_settings(self) -> None:
+        s = self.settings
+        s["show_moon_phase"] = self.moon_check.isChecked()
+        s["moon_position"] = self.moon_pos_combo.currentData()
+        s["moon_glow_intensity"] = self.moon_glow_slider.value() / 100
+        s["show_moon_marker"] = self.moon_marker_check.isChecked()
+
+    def load_from_settings(self) -> None:
+        s = self.settings
+        self._loading = True
+        try:
+            self.moon_check.setChecked(bool(s.get("show_moon_phase", False)))
+            idx = self.moon_pos_combo.findData(s.get("moon_position", "top_right"))
+            self.moon_pos_combo.setCurrentIndex(max(0, idx))
+            self.moon_glow_slider.setValue(
+                int(s.get("moon_glow_intensity", 0.0) * 100))
+            self.moon_marker_check.setChecked(bool(s.get("show_moon_marker", False)))
+        finally:
+            self._loading = False
+        self.update_dependent()
+
+    def update_dependent(self) -> None:
+        self.moon_pos_combo.setEnabled(self.moon_check.isChecked())
+
+    def summary(self) -> str:
+        parts = []
+        if self.settings.get("show_moon_phase"):
+            parts.append("phase icon")
+        if self.settings.get("moon_glow_intensity", 0.0) > 0:
+            parts.append("moonlight")
+        if self.settings.get("show_moon_marker"):
+            parts.append("ground marker")
+        return ", ".join(parts) if parts else "off"
+
+
+class NightExtrasPanel(_SettingsPanel):
+    """Fork additions to the Day/Night layer's Advanced popup."""
+
+    def __init__(self, settings: dict, on_change: Callable[[], None]):
+        super().__init__(settings, on_change)
+        layout = QVBoxLayout(self)
+        box = QGroupBox("Night side extras")
+        form = QFormLayout(box)
+        self.night_light_slider = QSlider(Qt.Horizontal)
+        self.night_light_slider.setRange(10, 100)  # 0.1x - 1.0x
+        self.night_light_slider.setToolTip(
+            "Scales the city-lights layer before the night-darkness "
+            "processing above is applied.")
+        self.night_light_slider.valueChanged.connect(self._changed)
+        form.addRow("City light brightness:", self.night_light_slider)
+        self.night_cloud_darken_slider = QSlider(Qt.Horizontal)
+        self.night_cloud_darken_slider.setRange(0, 100)
+        self.night_cloud_darken_slider.setToolTip(
+            "Clouds on the night side are dimmed by this much so they read "
+            "as shadowed rather than floating bright over a dark map.")
+        self.night_cloud_darken_slider.valueChanged.connect(self._changed)
+        form.addRow("Darken clouds at night:", self.night_cloud_darken_slider)
+        layout.addWidget(box)
+
+    def _write_settings(self) -> None:
+        s = self.settings
+        s["night_light_brightness"] = self.night_light_slider.value() / 100
+        s["night_cloud_darken"] = self.night_cloud_darken_slider.value() / 100
+
+    def load_from_settings(self) -> None:
+        s = self.settings
+        self._loading = True
+        try:
+            self.night_light_slider.setValue(
+                int(s.get("night_light_brightness", 1.0) * 100))
+            self.night_cloud_darken_slider.setValue(
+                int(s.get("night_cloud_darken", 0.55) * 100))
+        finally:
+            self._loading = False
+
+    def update_dependent(self) -> None:
+        pass
+
+
+class PerformancePanel(_SettingsPanel):
+    """Fork performance additions, hosted on the General tab under
+    upstream's own Performance box."""
+
+    def __init__(self, settings: dict, on_change: Callable[[], None]):
+        super().__init__(settings, on_change)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        box = QGroupBox("Render scheduling")
+        form = QFormLayout(box)
+
         self.priority_combo = QComboBox()
         for label, mode in [("Low - don't compete with games/apps", "low"),
                              ("Normal - finish renders faster", "normal")]:
@@ -592,7 +700,7 @@ class GraphicsTab(_SettingsTab):
             "take a little longer under load, but games and other "
             "programs keep their performance.")
         self.priority_combo.currentIndexChanged.connect(self._changed)
-        perf_form.addRow("Render CPU priority:", self.priority_combo)
+        form.addRow("Render CPU priority:", self.priority_combo)
 
         self.paced_combo = QComboBox()
         for label, secs in [("Off - render at full speed", 0),
@@ -608,7 +716,7 @@ class GraphicsTab(_SettingsTab):
             "games than low priority alone. Manual updates and previews "
             "always render at full speed.")
         self.paced_combo.currentIndexChanged.connect(self._changed)
-        perf_form.addRow("Paced auto-rendering:", self.paced_combo)
+        form.addRow("Paced auto-rendering:", self.paced_combo)
 
         self.display_off_pause_check = QCheckBox(
             "Skip automatic updates while the monitor is off, resume on wake")
@@ -618,28 +726,8 @@ class GraphicsTab(_SettingsTab):
             "the waiting update runs immediately so the wallpaper is "
             "current again. (Windows only; no effect elsewhere.)")
         self.display_off_pause_check.toggled.connect(self._changed)
-        perf_form.addRow(self.display_off_pause_check)
-        layout.addWidget(perf_box)
-
-        bench_box = QGroupBox("Quality & benchmarking")
-        bench_row = QHBoxLayout(bench_box)
-        bench_label = QLabel(
-            "Anti-aliasing (supersampling), per-step processing methods, "
-            "output format, and a pipeline benchmark all live in one window:")
-        bench_label.setStyleSheet("color:#888;")
-        bench_label.setWordWrap(True)
-        bench_row.addWidget(bench_label, stretch=1)
-        bench_btn = QPushButton("Advanced Graphics…")
-        bench_btn.clicked.connect(self._open_advanced_graphics)
-        bench_row.addWidget(bench_btn)
-        layout.addWidget(bench_box)
-
-        layout.addStretch()
-
-    def _open_advanced_graphics(self) -> None:
-        from .gui_benchmark import AdvancedGraphicsDialog
-        AdvancedGraphicsDialog(self, self.settings, self._get_cities(),
-                               self._sync_after_dialog).exec()
+        form.addRow(self.display_off_pause_check)
+        layout.addWidget(box)
 
     def _write_settings(self) -> None:
         s = self.settings

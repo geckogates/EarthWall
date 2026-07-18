@@ -122,6 +122,11 @@ DEFAULTS = {
     "warp_sampling": "bilinear",  # projection warp: bilinear|nearest
     "output_format": "png",  # saved wallpaper: png|jpeg|bmp
     "close_behavior": "tray",  # closing the settings window: "tray" | "exit"
+    # Which settings window to open: "fork" = the reorganized 5-tab
+    # layout (gui_settings_window.py); "classic" = upstream's original
+    # window exactly as it ships (gui_main_window.py). The --classic
+    # command-line flag forces the latter for a one-off look.
+    "ui_layout": "fork",
 }
 
 
