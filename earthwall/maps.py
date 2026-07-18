@@ -23,8 +23,9 @@ DEFAULT_NIGHT_MAP = Path(__file__).resolve().parent.parent / "assets" / "default
 USER_MAPS_DIR = Path.home() / ".config" / "earthwall" / "maps"
 
 # Imported maps get downscaled to this max width to keep render time and
-# disk usage sane - still comfortably sharper than any 4K display needs.
-IMPORT_MAX_WIDTH = 5400
+# disk usage sane - matches the high-res bundled maps, and leaves plenty
+# of source detail for zoomed-in views.
+IMPORT_MAX_WIDTH = 10800
 
 
 class MapImportError(Exception):
