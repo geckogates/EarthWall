@@ -127,6 +127,27 @@ def main() -> None:
     window.pause_btn.toggled.connect(pause_action.setChecked)
 
     menu.addSeparator()
+    # Escape hatch between the two settings-window layouts. Lives in the
+    # tray (not the window) so it's reachable from BOTH layouts - the
+    # upstream window has no fork controls, so without this, switching to
+    # the classic layout would be a one-way trip.
+    switch_action = menu.addAction(
+        "Switch to fork settings layout" if use_classic
+        else "Switch to upstream settings layout")
+
+    def _switch_layout() -> None:
+        import subprocess
+        s = settings_module.load_settings()
+        s["ui_layout"] = "fork" if use_classic else "classic"
+        settings_module.save_settings(s)
+        window.shutdown()
+        subprocess.Popen(
+            [sys.executable, "-m", "earthwall.gui"],
+            cwd=str(Path(__file__).resolve().parent.parent))
+        app.quit()
+
+    switch_action.triggered.connect(lambda: _switch_layout())
+
     quit_action = menu.addAction("Quit EarthWall")
     quit_action.triggered.connect(app.quit)
 

@@ -479,12 +479,24 @@ class SettingsWindow(MainWindow):
             return
         width, height = self._current_resolution()
         output_path = pick_next_wallpaper_path(WALLPAPER_BASE)
-        self.status_label.setText("Rendering…")
+        # Paced (spread-over-time) rendering applies only to the steady-
+        # state auto-update ticks. The FIRST render after launch always
+        # runs at full speed - with pacing set to minutes it would look
+        # like the app hangs at "Rendering…" on every startup, and there's
+        # no wallpaper on screen yet worth being gentle for.
+        paced = not manual and getattr(self, "_first_render_done", False)
+        self._first_render_done = True
+        paced_secs = int(self.settings.get("paced_render_seconds", 0) or 0)
+        if paced and paced_secs > 0:
+            self.status_label.setText(
+                f"Rendering (paced over ~{paced_secs}s to stay light on the CPU)…")
+        else:
+            self.status_label.setText("Rendering…")
         self._worker = RenderWorker(
             dict(self.settings), list(self.cities), str(output_path),
             width, height, apply_wallpaper=True,
             monitor_layout=self._render_layout(),
-            paced=not manual,
+            paced=paced,
         )
         self._worker.finished_ok.connect(self._on_render_done)
         self._worker.finished_err.connect(self._on_render_error)
