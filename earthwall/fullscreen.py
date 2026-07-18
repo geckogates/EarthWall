@@ -23,8 +23,55 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 
 _XPROP_TIMEOUT = 1.0   # generous cap; xprop is normally sub-10ms
+
+
+def _win32_fullscreen_active() -> bool:
+    """Windows equivalent: True when the foreground window covers an
+    entire monitor - i.e. a game or video running fullscreen/borderless.
+    Same safe-default philosophy as the X11 path: any failure returns
+    False so the update loop just proceeds."""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+
+        # The desktop/shell themselves cover the monitor - not a game.
+        cls = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls, 256)
+        if cls.value in ("Progman", "WorkerW", "Shell_TrayWnd",
+                          "Shell_SecondaryTrayWnd"):
+            return False
+
+        rect = wt.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                        ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+        MONITOR_DEFAULTTONEAREST = 2
+        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return False
+
+        mon = info.rcMonitor
+        # A maximized (non-fullscreen) window stops at the taskbar, so
+        # requiring full coverage of the monitor rect keeps this to true
+        # fullscreen/borderless windows.
+        return (rect.left <= mon.left and rect.top <= mon.top
+                and rect.right >= mon.right and rect.bottom >= mon.bottom)
+    except Exception:
+        return False
 
 
 def _which_xprop() -> str | None:
@@ -48,6 +95,8 @@ def is_fullscreen_window_active() -> bool:
     safe default - the worst outcome of a false negative is a wallpaper
     update while a game is running; the worst outcome of a false
     positive would be the wallpaper never updating."""
+    if sys.platform == "win32":
+        return _win32_fullscreen_active()
     xprop = _which_xprop()
     if xprop is None:
         return False
