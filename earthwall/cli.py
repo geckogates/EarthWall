@@ -103,6 +103,18 @@ def main() -> None:
                               "above the surface instead of orthographic "
                               "(0, default) - e.g. 400 (low orbit), 35786 "
                               "(geostationary), 384400 (the Moon).")
+    parser.add_argument("--globe-scale-mode", default="fit",
+                         choices=["fit", "fit_height", "fit_width", "actual"],
+                         help="Globe scale: 'fit' fits the disc to the "
+                              "screen's smaller side (default); "
+                              "'fit_height'/'fit_width' fill that dimension "
+                              "(the other may crop); 'actual' shows Earth at "
+                              "its true angular size from the view distance "
+                              "(see --globe-view-angle).")
+    parser.add_argument("--globe-view-angle", type=float, default=60.0,
+                         help="Camera field of view in degrees for "
+                              "--globe-scale-mode actual (0.1-120; smaller = "
+                              "telephoto, magnifies a distant Earth).")
     parser.add_argument("--show-hurricanes", action="store_true",
                          help="Mark active tropical cyclones (NOAA NHC feed).")
     parser.add_argument("--show-earthquakes", action="store_true",
@@ -167,6 +179,8 @@ def main() -> None:
         "fill_screen": args.fill,
         "fill_poles": not args.no_fill_poles,
         "globe_view_distance_km": args.globe_view_distance_km,
+        "globe_scale_mode": args.globe_scale_mode,
+        "globe_view_angle_deg": args.globe_view_angle,
         "show_moon": args.show_moon,
         "moon_position": args.moon_position,
         "show_stars": args.show_stars,

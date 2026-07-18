@@ -30,6 +30,7 @@ another panel's widgets, so panels stay independent.
 """
 from __future__ import annotations
 
+import math
 from typing import Callable
 
 from PySide6.QtCore import Qt
@@ -169,8 +170,68 @@ class ProjectionTab(_SettingsPanel):
         self.globe_distance_spin.valueChanged.connect(self._changed)
         dist_row.addWidget(self.globe_distance_spin)
         proj_layout.addLayout(dist_row)
+
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(QLabel("Globe scale:"))
+        self.globe_scale_combo = QComboBox()
+        for label, mode in [
+            ("Fit the screen", "fit"),
+            ("Fit to screen height", "fit_height"),
+            ("Fit to screen width", "fit_width"),
+            ("Actual size (from view distance)", "actual"),
+        ]:
+            self.globe_scale_combo.addItem(label, userData=mode)
+        self.globe_scale_combo.setToolTip(
+            "Globe and dual-globe only. \"Fit\" always sizes the disc to "
+            "the screen's smaller side (the classic look). Fit to height/"
+            "width fill that dimension - the rest can crop off-screen. "
+            "\"Actual size\" shows Earth at its true angular size as seen "
+            "from the view distance through the camera view angle below - "
+            "a small disc from the Moon, a dot from Mars. Zoom still "
+            "multiplies on top.")
+        self.globe_scale_combo.currentIndexChanged.connect(self._changed)
+        scale_row.addWidget(self.globe_scale_combo, stretch=1)
+        proj_layout.addLayout(scale_row)
+
+        angle_row = QHBoxLayout()
+        self.view_angle_label = QLabel("View angle:")
+        angle_row.addWidget(self.view_angle_label)
+        # Logarithmic: slider position t in 0..1000 maps to
+        # 0.1° * 1200^(t/1000), i.e. 0.1°-120°. The log scale is what
+        # makes the extreme telephoto range usable - realistic views from
+        # the outer planets need fractions of a degree to fill a screen.
+        self.view_angle_slider = QSlider(Qt.Horizontal)
+        self.view_angle_slider.setRange(0, 1000)
+        self.view_angle_slider.setToolTip(
+            "Camera field of view for \"Actual size\": 120° is an extreme "
+            "wide-angle lens (Earth appears small), 60° is a natural view, "
+            "fractions of a degree are extreme telephoto (magnifies a "
+            "distant Earth). Orthographic distance has no view angle.")
+        self.view_angle_slider.valueChanged.connect(self._on_view_angle_moved)
+        angle_row.addWidget(self.view_angle_slider, stretch=1)
+        self.view_angle_value = QLabel("60°")
+        self.view_angle_value.setMinimumWidth(48)
+        angle_row.addWidget(self.view_angle_value)
+        proj_layout.addLayout(angle_row)
+
         layout.addWidget(proj_box)
         layout.addStretch()
+
+    _FOV_MIN, _FOV_MAX = 0.1, 120.0
+
+    def _fov_from_slider(self, t: int) -> float:
+        return self._FOV_MIN * (self._FOV_MAX / self._FOV_MIN) ** (t / 1000.0)
+
+    def _slider_from_fov(self, fov: float) -> int:
+        fov = max(self._FOV_MIN, min(self._FOV_MAX, float(fov)))
+        return round(1000.0 * math.log(fov / self._FOV_MIN)
+                     / math.log(self._FOV_MAX / self._FOV_MIN))
+
+    def _on_view_angle_moved(self, *_a) -> None:
+        fov = self._fov_from_slider(self.view_angle_slider.value())
+        self.view_angle_value.setText(
+            f"{fov:.2f}°" if fov < 1 else f"{fov:.1f}°")
+        self._changed()
 
     def _on_zoom_moved(self, *_a) -> None:
         self.zoom_value_label.setText(f"{self.zoom_slider.value() / 100:.1f}x")
@@ -200,6 +261,9 @@ class ProjectionTab(_SettingsPanel):
         s["globe_view_distance_km"] = (
             float(self.globe_distance_spin.value()) if dist == "custom"
             else float(dist))
+        s["globe_scale_mode"] = self.globe_scale_combo.currentData()
+        s["globe_view_angle_deg"] = self._fov_from_slider(
+            self.view_angle_slider.value())
 
     def load_from_settings(self) -> None:
         s = self.settings
@@ -208,6 +272,13 @@ class ProjectionTab(_SettingsPanel):
             idx = self.projection_combo.findData(
                 s.get("projection", "equirectangular"))
             self.projection_combo.setCurrentIndex(max(0, idx))
+            idx = self.globe_scale_combo.findData(
+                s.get("globe_scale_mode", "fit"))
+            self.globe_scale_combo.setCurrentIndex(max(0, idx))
+            fov = float(s.get("globe_view_angle_deg", 60.0))
+            self.view_angle_slider.setValue(self._slider_from_fov(fov))
+            self.view_angle_value.setText(
+                f"{fov:.2f}°" if fov < 1 else f"{fov:.1f}°")
             self.zoom_slider.setValue(int(s.get("view_zoom", 1.0) * 100))
             self.zoom_value_label.setText(
                 f"{self.zoom_slider.value() / 100:.1f}x")
@@ -237,6 +308,20 @@ class ProjectionTab(_SettingsPanel):
         self.globe_distance_spin.setEnabled(
             is_globe and not is_auto_viewpoint
             and self.globe_distance_combo.currentData() == "custom")
+
+        self.globe_scale_combo.setEnabled(is_globe)
+        # The view angle only means something in "actual size" mode with a
+        # finite distance: either an explicit one, or the live distance a
+        # view-from-planet tracking mode supplies each render. Orthographic
+        # (infinite distance) has no view angle.
+        has_distance = (float(self.settings.get("globe_view_distance_km", 0.0)) > 0
+                        or is_auto_viewpoint)
+        angle_on = (is_globe
+                    and self.globe_scale_combo.currentData() == "actual"
+                    and has_distance)
+        for w in (self.view_angle_label, self.view_angle_slider,
+                  self.view_angle_value):
+            w.setEnabled(angle_on)
 
 
 class LocationPanel(_SettingsPanel):

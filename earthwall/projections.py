@@ -624,7 +624,8 @@ def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
               background: tuple[int, int, int] = (0, 0, 0),
               background_layer: np.ndarray | None = None,
               zoom: float = 1.0, fit: str = "fit", pan_y: float = 0.0,
-              sampling: str = "bilinear", pace=None, cache_key: tuple | None = None):
+              sampling: str = "bilinear", pace=None, cache_key: tuple | None = None,
+              scale_mult: float = 1.0):
     """Project a (already re-centered) equirectangular composite onto a
     width x height canvas, letterboxed on `background` (or, if
     `background_layer` is given, on that full-canvas HxWx3 image - used
@@ -643,7 +644,12 @@ def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
     Returns the image and a to_xy(rel_lon_deg, lat_deg) -> (x, y)|None
     function for placing markers in canvas coordinates."""
     zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(zoom)))
-    scale = min(width / (2 * proj.half_w), height / (2 * proj.half_h)) * zoom
+    # `scale_mult` deliberately bypasses the user-zoom clamp: the globe's
+    # scale modes (fit width/height, true angular size from the viewing
+    # distance) legitimately need factors far outside 0.5-8x - a
+    # realistic Earth seen from Neptune is a fraction of a pixel.
+    scale = (min(width / (2 * proj.half_w), height / (2 * proj.half_h))
+             * zoom * max(1e-9, float(scale_mult)))
     cx, cy = width / 2.0, height / 2.0
 
     cached = _WARP_CACHE.get(cache_key) if cache_key is not None else None

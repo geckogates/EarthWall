@@ -94,6 +94,11 @@ DEFAULTS = {
     # Globe only: 0 = orthographic (infinitely far away). >0 = a real
     # perspective view from this many km above the surface.
     "globe_view_distance_km": 0.0,
+    # Globe scale: "fit" (disc fits the smaller screen side, classic) |
+    # "fit_height" | "fit_width" | "actual" (true angular size from the
+    # view distance through a globe_view_angle_deg field-of-view camera).
+    "globe_scale_mode": "fit",
+    "globe_view_angle_deg": 60.0,
     "background_color": [0, 0, 0],  # letterbox fill for non-rect projections
     "show_moon_phase": False,  # moon-phase icon in a wallpaper corner
     "moon_position": "top_right",  # top_left | top_right | bottom_left | bottom_right

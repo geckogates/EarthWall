@@ -964,6 +964,14 @@ DEFAULT_VIEW = {
     "fill_screen": False,
     "fill_poles": True,
     "globe_view_distance_km": 0.0,
+    # Globe (and dual-globe) scale: "fit" = the disc exactly fits the
+    # screen's smaller side (classic look), "fit_height"/"fit_width" fill
+    # that dimension (the other may crop), "actual" = true angular size
+    # as seen from globe_view_distance_km through a camera with
+    # globe_view_angle_deg field of view - from the Moon Earth is a small
+    # disc, from Mars a dot; narrow the view angle (telephoto) to zoom in.
+    "globe_scale_mode": "fit",
+    "globe_view_angle_deg": 60.0,
     "background": (0, 0, 0),
     "show_stars": False,
     "star_density": 1.0,
@@ -1390,6 +1398,30 @@ def _render_map_image(width: int, height: int, cities: list[dict],
     proj = projections_module.resolve(v["projection"])
     if proj.id == "globe" and v["globe_view_distance_km"]:
         proj = projections_module.Globe(float(v["globe_view_distance_km"]))
+
+    # Globe scale modes (see DEFAULT_VIEW). Computed on the unwrapped
+    # projection - ObliqueAspect below doesn't carry the perspective
+    # attributes. The result multiplies the warp's plane->pixel scale
+    # (bypassing the user-zoom clamp; "actual" needs extreme factors).
+    globe_scale_mult = 1.0
+    if proj.id == "globe":
+        scale_mode = v["globe_scale_mode"]
+        if scale_mode == "fit_height":
+            globe_scale_mult = height / min(width, height)
+        elif scale_mode == "fit_width":
+            globe_scale_mult = width / min(width, height)
+        elif scale_mode == "actual" and getattr(proj, "P", None):
+            # Apparent angular radius of the whole planet (its limb) from
+            # a camera P Earth-radii from the center: alpha = asin(1/P).
+            # A pinhole camera with vertical field of view `fov` maps the
+            # screen height to that angle, so the disc's on-screen radius
+            # is (h/2) * tan(alpha)/tan(fov/2).
+            alpha = math.asin(1.0 / proj.P)
+            fov = math.radians(min(160.0, max(0.05,
+                                              float(v["globe_view_angle_deg"]))))
+            radius_px = (height / 2.0) * math.tan(alpha) / math.tan(fov / 2.0)
+            globe_scale_mult = radius_px / (min(width, height) / 2.0)
+
     # The plain equirectangular fast path fills the screen by stretching;
     # with extend enabled we skip it so the map keeps its true 2:1 shape
     # and the empty bands are filled by continuing the world instead.
@@ -1419,8 +1451,13 @@ def _render_map_image(width: int, height: int, cities: list[dict],
         eq_w, eq_h = width, height
     else:
         eq_h = max(height, width // 2)
-        if zoom > 1.0:
-            eq_h = int(eq_h * min(zoom, 4.0))
+        # The warp magnifies the source by the user zoom AND the globe
+        # scale multiplier (fit-width on a landscape screen enlarges the
+        # disc too) - scale the intermediate up with the product so the
+        # result stays sharp, capped and never past source resolution.
+        eff_zoom = zoom * globe_scale_mult
+        if eff_zoom > 1.0:
+            eq_h = int(eq_h * min(eff_zoom, 4.0))
         eq_w = eq_h * 2
 
     filter_name = "bilinear" if low_usage else v["resize_filter"]
@@ -1489,13 +1526,18 @@ def _render_map_image(width: int, height: int, cities: list[dict],
             fit = "fit"
         # The warp grid only depends on these view parameters, so repeat
         # renders of an unchanged view can reuse it (projections caches
-        # per cache_key).
+        # per cache_key). The perspective distance and scale multiplier
+        # MUST be part of the key: a Globe at 400 km and one at lunar
+        # distance both report id "globe", and reusing the grid across a
+        # distance change was exactly the "preview doesn't update" bug.
         warp_key = (proj.id, round(center_lat, 3), round(zoom, 3), fit,
-                    round(pan_y, 4), width, height)
+                    round(pan_y, 4), width, height,
+                    round(float(v["globe_view_distance_km"]), 1),
+                    round(globe_scale_mult, 6))
         final, to_xy = projections_module.reproject(
             composite, proj, width, height, background, background_layer,
             zoom=zoom, fit=fit, pan_y=pan_y, sampling=v["warp_sampling"],
-            pace=pace, cache_key=warp_key)
+            pace=pace, cache_key=warp_key, scale_mult=globe_scale_mult)
 
         def xy_fn(lon: float, lat: float):
             rel_lon = ((lon - center_lon + 180) % 360) - 180
@@ -1505,7 +1547,7 @@ def _render_map_image(width: int, height: int, cities: list[dict],
             # Same plane->pixels factor reproject used (globe half_w = 1),
             # and sun coords relative to the map center like everything
             # sampled through proj.inverse.
-            glow_scale = min(width, height) / 2.0 * zoom
+            glow_scale = min(width, height) / 2.0 * zoom * globe_scale_mult
             rel_sub_lon = ((sub_lon - center_lon + 180) % 360) - 180
             # With a straight-equator pan the disc center sits below/above
             # the canvas center by the pan distance.

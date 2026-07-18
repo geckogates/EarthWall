@@ -31,6 +31,8 @@ def view_from_settings(s: dict) -> dict:
         "fill_screen": s.get("view_fill", False),
         "fill_poles": s.get("view_fill_poles", True),
         "globe_view_distance_km": s.get("globe_view_distance_km", 0.0),
+        "globe_scale_mode": s.get("globe_scale_mode", "fit"),
+        "globe_view_angle_deg": s.get("globe_view_angle_deg", 60.0),
         "background": tuple(s.get("background_color", (0, 0, 0))),
         "show_stars": s.get("show_stars", False),
         "star_density": s.get("star_density", 1.0),
