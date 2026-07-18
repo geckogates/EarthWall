@@ -111,6 +111,25 @@ class SettingsWindow(MainWindow):
         darkness_box = _take_group_box(maps_page, "Night side darkness")
         clouds_page.deleteLater()  # empty shell now
 
+        # A few of upstream's checkbox labels are long enough to force a
+        # horizontal scrollbar at our window width; shorten them and keep
+        # the original wording as the tooltip. (Text-only changes on the
+        # widgets - upstream's builder code is untouched.)
+        for check, text in [
+            (self.start_in_tray_check, "Start hidden in the system tray"),
+            (self.low_usage_check, "Low usage mode (~30-50% less CPU)"),
+            (self.pause_on_fullscreen_check,
+             "Pause updates while a fullscreen app is active"),
+        ]:
+            if not check.toolTip():
+                check.setToolTip(check.text())
+            check.setText(text)
+        if hasattr(self, "tile_map_check"):
+            if not self.tile_map_check.toolTip():
+                self.tile_map_check.setToolTip(self.tile_map_check.text())
+            self.tile_map_check.setText(
+                "Tile the map horizontally (fills ultrawide gaps)")
+
         # Layer-row toggles come out of their boxes; the boxes' remaining
         # detail controls become the Advanced popups. Row labels are
         # shortened - the original wording moves to tooltips.
@@ -278,6 +297,45 @@ class SettingsWindow(MainWindow):
         tabs.addTab(self._make_scrollable(self.projection_tab), "Projection")
         tabs.addTab(self._make_scrollable(loc_page), "Location")
         tabs.addTab(self._make_scrollable(displays_page), "Display")
+
+        # Keep every page and popup within a sane width: wrap long labels
+        # and stop combos sizing themselves to their longest item, so no
+        # tab ever needs a horizontal scrollbar.
+        for page in (general_page, ml_page, self.projection_tab, loc_page,
+                     displays_page, self._daynight_dialog,
+                     self._clouds_dialog, self._hazards_dialog,
+                     self._weather_dialog, self._sky_dialog,
+                     self._moon_dialog, self._maps_dialog,
+                     self._cities_dialog):
+            self._compact_widths(page)
+
+    @staticmethod
+    def _compact_widths(root: QWidget) -> None:
+        """Post-process a page/dialog so no single widget can force the
+        layout wider than the window: long labels word-wrap, and combo
+        boxes stop demanding the width of their longest item (the popup
+        list still shows items in full)."""
+        from PySide6.QtWidgets import QAbstractSpinBox, QSizePolicy
+
+        for label in root.findChildren(QLabel):
+            if len(label.text()) > 60:
+                label.setWordWrap(True)
+                # A wrapped label must also be allowed to shrink, and -
+                # because Qt still propagates the unwrapped single-line
+                # width through group-box size hints - hard-capped.
+                pol = label.sizePolicy()
+                pol.setHorizontalPolicy(QSizePolicy.Ignored)
+                label.setSizePolicy(pol)
+                label.setMaximumWidth(640)
+        for combo in root.findChildren(QComboBox):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(12)
+        for spin in root.findChildren(QAbstractSpinBox):
+            # A range like "up to 1,000,000,000 km" otherwise sizes the
+            # box to fit its widest possible value.
+            if spin.minimumSizeHint().width() > 140:
+                spin.setMaximumWidth(160)
 
     def _make_dialog(self, title: str, *widgets: QWidget) -> QDialog:
         dlg = QDialog(self)

@@ -52,8 +52,8 @@ CENTER_MODES = [("Fixed point (pick on the map below)", "fixed"),
                 ("Sublunar antipode", "antilunar"),
                 ("Strongest storm (hurricane tracker)", "storm"),
                 ("Rotating (drift over time)", "rotating")]
-CENTER_MODES += [(f"View from {planets_module.DISPLAY_NAMES[b]} "
-                   f"(auto distance, Globe view)", f"view_{b}")
+CENTER_MODES += [(f"View from {planets_module.DISPLAY_NAMES[b]} (live)",
+                  f"view_{b}")
                  for b in planets_module.BODIES]
 
 _SUN_MOON_MODES = ("subsolar", "antisolar", "sublunar", "antilunar", "storm",
@@ -128,28 +128,29 @@ class ProjectionTab(_SettingsPanel):
         proj_layout.addLayout(zoom_row)
 
         self.fill_check = QCheckBox(
-            "Extend the map to the screen edges - the projection continues "
-            "past ±180° and over the poles until it fills the monitor")
+            "Fill the screen with the map (no letterbox)")
         self.fill_check.setToolTip(
-            "Van der Grinten, Mollweide… normally leave letterbox "
-            "background around their outline; this keeps the map at its "
-            "normal size and continues the world (wrapping around) into "
-            "that space instead. The globe keeps its background - there's "
-            "nothing beyond its edge to show.")
+            "The projection continues past ±180° and over the poles until "
+            "it fills the monitor. Van der Grinten, Mollweide… normally "
+            "leave letterbox background around their outline; this keeps "
+            "the map at its normal size and continues the world (wrapping "
+            "around) into that space instead. The globe keeps its "
+            "background - there's nothing beyond its edge to show.")
         self.fill_check.toggled.connect(self._changed)
         proj_layout.addWidget(self.fill_check)
 
         poles_row = QHBoxLayout()
         poles_row.addSpacing(22)
-        self.fill_poles_check = QCheckBox(
-            "Also continue past the poles (uncheck to only repeat east-west "
-            "and keep the background above/below)")
+        self.fill_poles_check = QCheckBox("Also continue past the poles")
+        self.fill_poles_check.setToolTip(
+            "Unchecked, the world only repeats east-west and the "
+            "background stays above/below the map.")
         self.fill_poles_check.toggled.connect(self._changed)
         poles_row.addWidget(self.fill_poles_check)
         proj_layout.addLayout(poles_row)
 
         dist_row = QHBoxLayout()
-        dist_row.addWidget(QLabel("Globe view distance:"))
+        dist_row.addWidget(QLabel("View distance:"))
         self.globe_distance_combo = QComboBox()
         for label, km in GLOBE_DISTANCE_PRESETS:
             self.globe_distance_combo.addItem(label, userData=km)
@@ -296,8 +297,7 @@ class LocationPanel(_SettingsPanel):
         center_layout.addLayout(lat_mode_row)
 
         self.straight_equator_check = QCheckBox(
-            "Don't curve the equator - slide the view up/down to the "
-            "latitude instead of tilting the globe")
+            "Keep the equator straight")
         self.straight_equator_check.setToolTip(
             "Tilting rotates the whole sphere, which bends the equator as "
             "the viewpoint leaves it. This keeps the normal equatorial "
@@ -348,7 +348,7 @@ class LocationPanel(_SettingsPanel):
         presets_row = QHBoxLayout()
         self._center_preset_buttons = []
         for label, lon, lat in [("Americas", -90, None),
-                                 ("Atlantic (default)", 0, None),
+                                 ("Atlantic", 0, None),
                                  ("Asia", 100, None),
                                  ("Pacific", 150, None),
                                  ("North Pole", None, 90),
@@ -719,7 +719,7 @@ class PerformancePanel(_SettingsPanel):
         form.addRow("Paced auto-rendering:", self.paced_combo)
 
         self.display_off_pause_check = QCheckBox(
-            "Skip automatic updates while the monitor is off, resume on wake")
+            "Pause updates while the display is off")
         self.display_off_pause_check.setToolTip(
             "While the display sleeps there's nothing to show, so "
             "scheduled renders wait. The moment the monitor comes back on "
