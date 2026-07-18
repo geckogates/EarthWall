@@ -76,6 +76,52 @@ DEFAULTS = {
     "monitor_configs": {},  # keyed by monitor index (str) - see monitors.py
     "paused": False,
     "temp_units": "C",  # "C" or "F"
+    # --- View layer (projections / viewpoints - see render.DEFAULT_VIEW) ---
+    "projection": "equirectangular",
+    # What the view is centered on: fixed | subsolar | antisolar |
+    # sublunar | antilunar | rotating | storm | view_<body> (sun, moon,
+    # mercury..neptune - the body's real current sub-point and distance).
+    "center_mode": "fixed",
+    # What the view's latitude follows: "object" = the tracked object's
+    # latitude; "equator" = always 0° (only longitude follows); "custom"
+    # = the manual center_lat value.
+    "center_lat_mode": "object",
+    "center_straight_equator": False,  # pan to the latitude instead of tilting
+    "rotation_speed_deg_per_min": 1.0,  # used when center_mode == "rotating"
+    "view_zoom": 1.0,   # projection zoom, works for every projection
+    "view_fill": False,  # continue the projection past its edges to fill the screen
+    "view_fill_poles": True,  # False = only wrap east-west
+    # Globe only: 0 = orthographic (infinitely far away). >0 = a real
+    # perspective view from this many km above the surface.
+    "globe_view_distance_km": 0.0,
+    "background_color": [0, 0, 0],  # letterbox fill for non-rect projections
+    "show_moon_phase": False,  # moon-phase icon in a wallpaper corner
+    "moon_position": "top_right",  # top_left | top_right | bottom_left | bottom_right
+    "show_stars": False,
+    "star_density": 1.0,
+    "twilight_glow": False,
+    "night_cloud_darken": 0.55,  # 0 = clouds unlit at night, 1 = near-black
+    "night_light_brightness": 1.0,  # scales city-light intensity
+    "atmosphere_glow": False,  # sunlit limb glow around the globe view
+    "atmosphere_glow_intensity": 1.0,
+    "moon_glow_intensity": 0.0,  # 0 = off; light the moon casts on the night side
+    "show_sun_marker": False,  # icon at the point directly under the sun
+    "show_moon_marker": False,  # icon at the point directly under the moon
+    # --- Advanced graphics (benchmark-tunable pipeline knobs) ---
+    # Render this many times larger then downscale - supersampling anti-
+    # aliasing for clean edges (globe limb etc.). 1.0 = off.
+    "supersampling": 2.0,
+    "render_priority": "low",  # "low" | "normal" thread priority for renders
+    "pause_when_display_off": True,  # skip auto-updates while the monitor sleeps
+    # Auto-update renders can be spread over this many seconds in small
+    # chunks (with sleeps between) so CPU load stays low; 0 = full speed.
+    # Manual updates always run at full speed.
+    "paced_render_seconds": 0,
+    "resize_filter": "lanczos",  # source downscale: lanczos|bicubic|bilinear|box
+    "downscale_filter": "lanczos",  # supersample downscale: lanczos|bicubic|box
+    "warp_sampling": "bilinear",  # projection warp: bilinear|nearest
+    "output_format": "png",  # saved wallpaper: png|jpeg|bmp
+    "close_behavior": "tray",  # closing the settings window: "tray" | "exit"
 }
 
 

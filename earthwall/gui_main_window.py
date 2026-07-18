@@ -5,7 +5,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer
 from PySide6.QtGui import QPixmap, QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 from . import autostart, maps as maps_module, settings as settings_module
 from .gui_city_dialog import CityDialog
 from .gui_map_dialog import ImportMapDialog
+from .gui_power import DisplayPowerWatcher
+from .gui_view_tabs import ViewTab, EffectsTab, GraphicsTab
 from .gui_widgets import ClickJumpSlider, LabeledSlider
 from .gui_worker import RenderWorker
 from .wallpaper import pick_next_wallpaper_path
@@ -45,17 +47,8 @@ PREVIEW_DEBOUNCE_MS = 350
 
 
 def _detect_resolution() -> tuple[int, int]:
-    try:
-        out = subprocess.run(["xrandr"], capture_output=True, text=True, check=True).stdout
-        for line in out.splitlines():
-            if " connected" in line and "primary" in line:
-                for token in line.split():
-                    if "x" in token and token[0].isdigit():
-                        w, h = token.split("+")[0].split("x")
-                        return int(w), int(h)
-    except Exception:
-        pass
-    return 3840, 2160
+    from .monitors import primary_resolution
+    return primary_resolution()
 
 
 class MainWindow(QMainWindow):
@@ -95,6 +88,17 @@ class MainWindow(QMainWindow):
         self._refresh_city_table()
         self._restart_timer()
         self._initializing = False
+
+        # Display power watcher (Windows): lets auto-updates skip while
+        # the monitor sleeps and catch up the moment it wakes. Inert on
+        # other platforms (display_on stays True).
+        self._update_pending = False
+        self._power_watcher = DisplayPowerWatcher(self)
+        try:
+            self._power_watcher.register(int(self.winId()))
+        except Exception:
+            pass
+        self._power_watcher.display_changed.connect(self._on_display_power)
 
         # Monitor detection has to happen before the first render, and it
         # can't wait for showEvent - if the user has "Start in tray" on
@@ -213,8 +217,18 @@ class MainWindow(QMainWindow):
         # worst case a scrollbar appears instead.
         tabs.addTab(self._make_scrollable(self._build_general_tab()), "General")
         tabs.addTab(self._make_scrollable(self._build_map_tab()), "Maps")
+        # Fork tabs (projections/viewpoints, sky effects, render tuning) -
+        # self-contained widgets, see gui_view_tabs.py.
+        self.view_tab = ViewTab(self.settings, self._on_view_tabs_changed)
+        tabs.addTab(self._make_scrollable(self.view_tab), "View")
+        self.effects_tab = EffectsTab(self.settings, self._on_view_tabs_changed)
+        tabs.addTab(self._make_scrollable(self.effects_tab), "Effects")
         tabs.addTab(self._make_scrollable(self._build_clouds_weather_tab()), "Clouds && Weather")
         tabs.addTab(self._make_scrollable(self._build_displays_tab()), "Map View && Display")
+        self.graphics_tab = GraphicsTab(
+            self.settings, self._on_view_tabs_changed,
+            lambda: self.cities, self._sync_after_graphics_dialog)
+        tabs.addTab(self._make_scrollable(self.graphics_tab), "Graphics")
         tabs.addTab(self._make_scrollable(self._build_cities_tab()), "Cities")
         root.addWidget(tabs, stretch=1)
 
@@ -584,6 +598,11 @@ class MainWindow(QMainWindow):
         map_btn_row.addWidget(self.delete_map_btn)
         map_btn_row.addStretch()
         layout.addLayout(map_btn_row)
+
+        # Extra downloadable built-in imagery (see gui_map_download.py).
+        from .gui_map_download import MapDownloadBox
+        self.map_download_box = MapDownloadBox(self._on_maps_downloaded)
+        layout.addWidget(self.map_download_box)
 
         # Map centre (longitude/latitude) now lives on the Map View &
         # Display tab as a slider row - the draggable dot picker that
@@ -1594,6 +1613,10 @@ class MainWindow(QMainWindow):
         self.pause_btn.setText("Resume Auto-Update" if s["paused"] else "Pause Auto-Update")
         self.pause_btn.blockSignals(False)
 
+        # Fork tabs populate themselves from the shared settings dict.
+        for tab in (self.view_tab, self.effects_tab, self.graphics_tab):
+            tab.load_from_settings()
+
     def _current_resolution(self) -> tuple[int, int]:
         # In multi-monitor "span"/"independent" modes the render target
         # IS the virtual desktop, not any single monitor. This makes both
@@ -1651,6 +1674,43 @@ class MainWindow(QMainWindow):
                 [Monitor(0, "render", 0, 0, rw, rh, is_primary=True)],
                 0, 0, rw, rh)
         return None
+
+    def _on_view_tabs_changed(self) -> None:
+        """Change handler for the fork's View/Effects/Graphics tabs. They
+        write their settings keys themselves; here we just keep the
+        Displays-tab longitude widgets in sync (both UIs edit
+        settings["center_lon"]) and run the normal changed path."""
+        lon = int(round(self.settings.get("center_lon", 0.0)))
+        for w in (self.center_lon_spin, self.center_lon_slider):
+            w.blockSignals(True)
+            w.setValue(lon)
+            w.blockSignals(False)
+        if hasattr(self, "longitude_view_slider"):
+            self.longitude_view_slider.blockSignals(True)
+            self.longitude_view_slider.setValue(lon)
+            self.longitude_view_slider.blockSignals(False)
+        # The Effects tab's atmosphere controls depend on the projection
+        # chosen in the View tab.
+        self.effects_tab.update_dependent()
+        self._on_settings_changed()
+
+    def _sync_after_graphics_dialog(self) -> None:
+        """The Advanced Graphics dialog writes straight into the live
+        settings dict - persist and refresh, same as any other change."""
+        settings_module.save_settings(self.settings)
+        self._schedule_preview_update()
+
+    def _render_thread_priority(self):
+        if self.settings.get("render_priority", "low") == "low":
+            return QThread.LowestPriority
+        return QThread.InheritPriority
+
+    def _on_display_power(self, on: bool) -> None:
+        if on and getattr(self, "_update_pending", False):
+            # Give the desktop a moment to settle after wake, then catch
+            # up right away instead of waiting for the next timer tick.
+            self._update_pending = False
+            QTimer.singleShot(1500, self.trigger_update)
 
     def _on_settings_changed(self, *_args) -> None:
         if self._initializing:
@@ -1774,6 +1834,14 @@ class MainWindow(QMainWindow):
         settings_module.save_settings(self.settings)
         info = maps_module.list_map_sets().get(map_id, {})
         self.delete_map_btn.setEnabled(not info.get("builtin", True))
+        self.view_tab.refresh_map_image()
+        self._schedule_preview_update()
+
+    def _on_maps_downloaded(self) -> None:
+        """New built-in imagery just landed - refresh everything that
+        shows or samples the map list."""
+        self._refresh_map_list()
+        self.view_tab.refresh_map_image()
         self._schedule_preview_update()
 
     def _on_import_map(self) -> None:
@@ -2251,6 +2319,14 @@ class MainWindow(QMainWindow):
                     return
             except Exception:
                 pass  # detection failure = fall through to normal render
+        # Display asleep (Windows power notification): nothing to show, so
+        # defer the auto-update; _on_display_power catches up on wake.
+        if (self.settings.get("pause_when_display_off", True)
+                and not getattr(self, "_manual_update", False)
+                and not self._power_watcher.display_on):
+            self._update_pending = True
+            self.status_label.setText("Update waiting - display is off")
+            return
         width, height = self._current_resolution()
         output_path = pick_next_wallpaper_path(WALLPAPER_BASE)
         self.status_label.setText("Rendering…")
@@ -2258,12 +2334,15 @@ class MainWindow(QMainWindow):
             dict(self.settings), list(self.cities), str(output_path),
             width, height, apply_wallpaper=True,
             monitor_layout=self._render_layout(),
+            # Auto-tick renders may be paced (spread over time); a manual
+            # Update Now always runs at full speed.
+            paced=not getattr(self, "_manual_update", False),
         )
         self._worker.finished_ok.connect(self._on_render_done)
         self._worker.finished_err.connect(self._on_render_error)
         self._worker.finished.connect(self._worker.deleteLater)
         self._worker.finished.connect(self._clear_worker_ref)
-        self._worker.start()
+        self._worker.start(self._render_thread_priority())
         self._update_busy_indicator()
 
     def trigger_preview_update(self) -> None:
@@ -2285,7 +2364,7 @@ class MainWindow(QMainWindow):
         self._preview_worker.finished_err.connect(self._on_render_error)
         self._preview_worker.finished.connect(self._preview_worker.deleteLater)
         self._preview_worker.finished.connect(self._clear_preview_worker_ref)
-        self._preview_worker.start()
+        self._preview_worker.start(self._render_thread_priority())
         self._update_busy_indicator()
 
     def _clear_worker_ref(self) -> None:

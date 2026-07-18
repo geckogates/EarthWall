@@ -51,20 +51,38 @@ def _save_cache_atomic(raw_bytes: bytes) -> None:
     os.replace(tmp, CACHE_PATH)
 
 
-def get_cloud_layer(timeout: float = 6.0) -> Image.Image | None:
+def cloud_data_age_seconds() -> float | None:
+    """Age of the cached cloud layer in seconds (time since it was last
+    downloaded), or None if nothing has been fetched yet. Used by the GUI
+    to show how current the cloud overlay is."""
+    try:
+        if CACHE_PATH.exists():
+            return max(0.0, time.time() - CACHE_PATH.stat().st_mtime)
+    except OSError:
+        pass
+    return None
+
+
+def get_cloud_layer(timeout: float = 6.0, force: bool = False,
+                    max_age: float = CACHE_MAX_AGE) -> Image.Image | None:
     """Return an RGBA cloud layer (white clouds, transparent elsewhere).
 
     Returns the freshest layer available, falling back through: fresh disk
     cache -> newly fetched -> in-memory last-known-good -> stale disk
     cache -> None (only ever None if clouds have never been available).
-    """
+
+    `force` skips the still-fresh cache and the retry backoff to
+    re-download now (the GUI's "download clouds now" button); `max_age`
+    is how old the cache may get before a refresh is attempted (the
+    source itself updates every ~3 hours, so smaller values just retry
+    sooner after an outage)."""
     global _last_good, _last_attempt
 
     with _lock:
         # Fresh disk cache? Use it (also covers first call after restart).
-        if CACHE_PATH.exists():
+        if CACHE_PATH.exists() and not force:
             age = time.time() - CACHE_PATH.stat().st_mtime
-            if age < CACHE_MAX_AGE:
+            if age < max_age:
                 cached = _load_cache()
                 if cached is not None:
                     _last_good = cached
@@ -74,7 +92,7 @@ def get_cloud_layer(timeout: float = 6.0) -> Image.Image | None:
         # recently (avoids a 6-second timeout stalling every render while
         # offline - fail fast and reuse what we have).
         now = time.time()
-        if now - _last_attempt >= _RETRY_BACKOFF:
+        if force or now - _last_attempt >= _RETRY_BACKOFF:
             _last_attempt = now
             try:
                 resp = requests.get(CLOUD_URL, timeout=timeout)

@@ -35,7 +35,10 @@ from PySide6.QtCore import Qt
 
 from . import maps as maps_module
 from . import projections as projections_module
-from .render import RESIZE_FILTERS, _load_maps, render_image
+from datetime import datetime
+
+from .render import RESIZE_FILTERS, _load_maps, _render_map_image
+from .sun import subsolar_point
 
 # (settings key, title, [(method, hint), ...]) - description text lives in
 # the combo's tooltip to keep each step to a single compact row.
@@ -93,7 +96,7 @@ class BenchmarkWorker(QThread):
         try:
             map_id = self.s.get("map_set", "blue_marble_july")
             self.progress.emit("Loading source map…")
-            _, day, _night = _load_maps(map_id)
+            day, _night = _load_maps(map_id)
 
             self.progress.emit("Timing source resize filters…")
             for method, _ in STEPS[0][3]:
@@ -149,18 +152,26 @@ class BenchmarkWorker(QThread):
         rw, rh = round(TEST_W * ss), round(TEST_H * ss)
 
         def run_once():
-            img = render_image(
-                rw, rh, self.cities,
-                map_id=s.get("map_set", "blue_marble_july"),
-                projection=s.get("projection", "globe"),
-                zoom=s.get("view_zoom", 1.0),
-                fill_screen=s.get("view_fill", False),
-                show_stars=s.get("show_stars", False),
-                atmosphere_glow=s.get("atmosphere_glow", False),
-                globe_view_distance_km=s.get("globe_view_distance_km", 0.0),
-                cloud_layer=cloud_layer,
-                resize_filter=s.get("resize_filter", "lanczos"),
-                warp_sampling=s.get("warp_sampling", "bilinear"))
+            when = datetime.now().astimezone()
+            sub_lat, sub_lon = subsolar_point(when)
+            view = {
+                "projection": s.get("projection", "globe"),
+                "zoom": s.get("view_zoom", 1.0),
+                "fill_screen": s.get("view_fill", False),
+                "show_stars": s.get("show_stars", False),
+                "atmosphere_glow": s.get("atmosphere_glow", False),
+                "globe_view_distance_km": s.get("globe_view_distance_km", 0.0),
+                "resize_filter": s.get("resize_filter", "lanczos"),
+                "warp_sampling": s.get("warp_sampling", "bilinear"),
+            }
+            img = _render_map_image(
+                rw, rh, self.cities, when, sub_lat, sub_lon,
+                s.get("map_set", "blue_marble_july"),
+                s.get("center_lon", 0.0), s.get("twilight_width_deg", 7.0),
+                s.get("night_darkness", 0.85), cloud_layer,
+                s.get("cloud_opacity", 0.35), s.get("cloud_density", 1.0),
+                s.get("night_view", True), s.get("temp_units", "C"), None,
+                view=view)
             if ss > 1.0:
                 f = RESIZE_FILTERS.get(s.get("downscale_filter", "lanczos"),
                                        Image.LANCZOS)

@@ -1010,9 +1010,15 @@ def resolve_view_center(view: dict, when: datetime,
         minutes = when.timestamp() / 60.0
         lon = ((minutes * speed) % 360.0 + 180.0) % 360.0 - 180.0
         return lon, None, 0.0
-    if mode == "storm" and hurricanes:
-        strongest = max(hurricanes, key=lambda s: s.get("intensity_kt") or 0)
-        return strongest["lon"], strongest["lat"], 0.0
+    if mode == "storm":
+        # Storm positions may come from the drawn hurricane list, or -
+        # when hurricane markers are switched off - from a positions-only
+        # list the caller stashed in the view dict.
+        storms = hurricanes or view.get("storm_positions")
+        if storms:
+            strongest = max(storms, key=lambda s: s.get("intensity_kt") or 0)
+            return strongest["lon"], strongest["lat"], 0.0
+        return None, None, 0.0
     if mode in VIEWPOINT_CENTER_MODES:
         lat, lon, dist_km = planets_module.viewpoint(
             VIEWPOINT_CENTER_MODES[mode], when)
@@ -1800,7 +1806,12 @@ def render(output_path: str | Path, width: int, height: int,
            view: dict | None = None,
            # Optional zero-arg callable invoked between expensive stages
            # (the GUI worker uses it to yield/abort mid-render).
-           pace=None) -> None:
+           pace=None,
+           # Render supersample times larger, then downscale to the real
+           # size before saving - anti-aliases every hard edge (globe
+           # limb, projection outlines, markers). 1.0 = off.
+           supersample: float = 1.0,
+           downscale_filter: str = "lanczos") -> None:
     """Render one wallpaper frame and save it to `output_path`.
 
     Modes:
@@ -1817,6 +1828,14 @@ def render(output_path: str | Path, width: int, height: int,
     """
     when = when or datetime.now().astimezone()
     sub_lat, sub_lon = subsolar_point(when)
+
+    # Supersampling: compose everything at an enlarged size and downscale
+    # to the requested size just before saving.
+    supersample = max(1.0, min(4.0, float(supersample)))
+    out_w, out_h = width, height
+    if supersample > 1.0:
+        width = round(width * supersample)
+        height = round(height * supersample)
 
     # Resolve a tracking center_mode into concrete coordinates once, up
     # front, so every monitor mode below sees the same resolved center.
@@ -1951,6 +1970,10 @@ def render(output_path: str | Path, width: int, height: int,
                                             width, height,
                                             map_rect_for_overlay)
 
+    if supersample > 1.0:
+        resample = RESIZE_FILTERS.get(downscale_filter, Image.LANCZOS)
+        composite = composite.resize((out_w, out_h), resample)
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1961,7 +1984,7 @@ def render(output_path: str | Path, width: int, height: int,
     # os.replace() is atomic on the same filesystem, so readers only ever
     # see either the complete old image or the complete new one.
     suffix = output_path.suffix.lower()
-    fmt = "JPEG" if suffix in (".jpg", ".jpeg") else "PNG"
+    fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".bmp": "BMP"}.get(suffix, "PNG")
     tmp_path = output_path.with_name(output_path.name + ".tmp")
     if fmt == "JPEG":
         composite.save(tmp_path, format=fmt, quality=90)
