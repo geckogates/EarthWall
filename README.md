@@ -1,13 +1,41 @@
 ![EarthWall](assets/Icon/Transparent/convertico-icon-transparent_128x128.png)
 # EarthWall
 
-A live, real-time Earth wallpaper for Linux: flat equirectangular map,
-astronomically accurate day/night terminator, night-side city lights,
-and richly customisable city markers showing local time, current weather,
-and personal notes — all managed through a proper desktop app.
+A live, real-time Earth wallpaper for Linux (and Windows): flat
+equirectangular map, astronomically accurate day/night terminator,
+night-side city lights, and richly customisable city markers showing
+local time, current weather, and personal notes — all managed through a
+proper desktop app.
 
 Built as a Linux-native alternative to DeskSoft's EarthView, using real
 NASA Blue Marble / Black Marble imagery.
+
+This fork ([geckogates/EarthWall](https://github.com/geckogates/EarthWall))
+adds on top of [sungam3d/EarthWall](https://github.com/sungam3d/EarthWall):
+
+- **Native Windows support** — wallpaper setting (IDesktopWallpaper /
+  SystemParametersInfoW, with span support), start-at-login via the HKCU
+  Run key, Win32 monitor enumeration, fullscreen-game detection, and
+  display-sleep pause with instant catch-up on wake.
+- **Map projections** — Van der Grinten, Robinson, Mollweide, Hammer,
+  Miller, Mercator, Transverse Mercator, Sinusoidal, azimuthal views, and
+  an orthographic/perspective **Globe** (with a real viewing distance:
+  low orbit up to lunar distance and beyond), plus a side-by-side
+  Globe + antipode mode. Zoom and an oblique view latitude work for every
+  projection, and any projection can extend past its edges to fill the
+  screen.
+- **Solar-system viewpoints** — center the view on the sun/moon sub-point
+  or its antipode, follow the strongest hurricane, drift (rotate) over
+  time, or track "what does Earth look like from Mars right now" for any
+  planet (real current sub-point and distance).
+- **Sky effects** — star-field background, thin physically-styled
+  atmosphere shell on the globe limb, warm twilight glow, moonlight on
+  the night side, moon-phase corner icon, sun/moon ground markers.
+- **Advanced graphics** — supersampling anti-aliasing, per-step
+  resampling method choices, output format, render CPU priority, paced
+  (spread-over-time) auto-renders, and a built-in pipeline benchmark.
+- **Extra downloadable maps** — the four seasonal Blue Marble months at
+  10800x5400 plus a stylized map, fetched on demand from the Maps tab.
 
 ## Screenshots
 
@@ -185,6 +213,8 @@ NASA Blue Marble / Black Marble imagery.
 
 ## Install
 
+Linux:
+
 ```bash
 cd earthwall
 python3 -m venv venv
@@ -192,13 +222,23 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+Windows (PowerShell or cmd):
+
+```powershell
+cd earthwall
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+```
+
 ## Run it
 
 ```bash
-./run_gui.sh
+./run_gui.sh      # Linux
+run_gui.bat       # Windows
 ```
 
-(or, equivalently: `source venv/bin/activate && python -m earthwall.gui`)
+(or, equivalently: activate the venv and run `python -m earthwall.gui`)
 
 The first launch also adds EarthWall to your applications menu, so after
 that first run you can just search for "EarthWall" in your app launcher
