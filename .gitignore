@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+venv/
+
+# Map imagery is downloaded from its sources (NASA Blue Marble / Black
+# Marble, Solar System Scope), not committed - use the Maps tab's
+# download button or tools/fetch_hires_maps.py after checking out.
+assets/maps/*/day.jpg
+assets/maps/*/day.png
+assets/maps/*/night.jpg
+assets/maps/*/night.png
+assets/default_night/night.jpg
+
+# Local AI-agent instruction files - not part of the app
+AGENTS.md
+CLAUDE.md
