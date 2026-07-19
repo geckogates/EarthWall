@@ -105,6 +105,13 @@ DEFAULTS = {
     "show_stars": False,
     "star_density": 1.0,
     "twilight_glow": False,
+    # How old (minutes) the cached cloud image may get before a re-
+    # download is attempted; expiry revalidates against the server's ETag
+    # first, so an unchanged image costs ~1 KB, not the full ~7 MB.
+    "cloud_refresh_minutes": 180,
+    # Ask the server for newer cloud data on EVERY render (cheap ETag
+    # check, full download only when the image actually changed).
+    "cloud_check_on_render": False,
     "night_cloud_darken": 0.55,  # 0 = clouds unlit at night, 1 = near-black
     "night_light_brightness": 1.0,  # scales city-light intensity
     "atmosphere_glow": False,  # sunlit limb glow around the globe view

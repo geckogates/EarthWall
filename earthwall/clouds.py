@@ -29,6 +29,14 @@ from PIL import Image
 
 CLOUD_URL = "https://clouds.matteason.co.uk/images/4096x2048/clouds-alpha.png"
 CACHE_PATH = Path.home() / ".cache" / "earthwall" / "clouds-alpha.png"
+# The cached image's ETag (the server's content fingerprint), stored next
+# to it. The cloud host (Cloudflare-fronted) supports conditional GET: a
+# request carrying If-None-Match with this value answers 304 with an
+# empty body when the image hasn't changed (~1 KB round trip vs the
+# ~7 MB file), and delivers the new image in the very same request when
+# it has. It sends no Last-Modified date - the ETag is the only
+# freshness signal, which is all we need.
+_META_PATH = CACHE_PATH.with_name(CACHE_PATH.name + ".meta.json")
 CACHE_MAX_AGE = 3 * 60 * 60  # the source updates every 3 hours, matches that
 
 _lock = threading.Lock()
@@ -44,11 +52,27 @@ def _load_cache() -> Image.Image | None:
         return None
 
 
-def _save_cache_atomic(raw_bytes: bytes) -> None:
+def _cached_etag() -> str | None:
+    try:
+        import json
+        return json.loads(_META_PATH.read_text()).get("etag") or None
+    except Exception:
+        return None
+
+
+def _save_cache_atomic(raw_bytes: bytes, etag: str | None = None) -> None:
     CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = CACHE_PATH.with_name(CACHE_PATH.name + ".tmp")
     tmp.write_bytes(raw_bytes)
     os.replace(tmp, CACHE_PATH)
+    try:
+        import json
+        if etag:
+            _META_PATH.write_text(json.dumps({"etag": etag}))
+        else:
+            _META_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass  # metadata is an optimisation only, never worth failing over
 
 
 def cloud_data_age_seconds() -> float | None:
@@ -64,7 +88,8 @@ def cloud_data_age_seconds() -> float | None:
 
 
 def get_cloud_layer(timeout: float = 6.0, force: bool = False,
-                    max_age: float = CACHE_MAX_AGE) -> Image.Image | None:
+                    max_age: float = CACHE_MAX_AGE,
+                    check_newer: bool = False) -> Image.Image | None:
     """Return an RGBA cloud layer (white clouds, transparent elsewhere).
 
     Returns the freshest layer available, falling back through: fresh disk
@@ -75,36 +100,57 @@ def get_cloud_layer(timeout: float = 6.0, force: bool = False,
     re-download now (the GUI's "download clouds now" button); `max_age`
     is how old the cache may get before a refresh is attempted (the
     source itself updates every ~3 hours, so smaller values just retry
-    sooner after an outage)."""
+    sooner after an outage). `check_newer` asks the server on EVERY call
+    whether the image changed, even while the cache is still fresh - a
+    conditional request against the stored ETag costs ~1 KB when the
+    answer is "no" (304) and downloads the new image in that same request
+    when it's "yes", so clouds update the moment the source publishes
+    instead of when the cache happens to expire."""
     global _last_good, _last_attempt
 
     with _lock:
-        # Fresh disk cache? Use it (also covers first call after restart).
+        cache_is_fresh = False
         if CACHE_PATH.exists() and not force:
             age = time.time() - CACHE_PATH.stat().st_mtime
-            if age < max_age:
+            cache_is_fresh = age < max_age
+            if cache_is_fresh and not check_newer:
                 cached = _load_cache()
                 if cached is not None:
                     _last_good = cached
                     return _last_good
 
-        # Cache is stale/missing. Try a refresh, unless we failed very
-        # recently (avoids a 6-second timeout stalling every render while
-        # offline - fail fast and reuse what we have).
+        # Ask the network - unless we failed very recently (avoids a
+        # 6-second timeout stalling every render while offline, and rate-
+        # limits the check_newer probes to one per backoff window). The
+        # request is conditional whenever we have a cached copy with a
+        # known ETag: 304 = unchanged, anything else = new data.
         now = time.time()
         if force or now - _last_attempt >= _RETRY_BACKOFF:
             _last_attempt = now
             try:
-                resp = requests.get(CLOUD_URL, timeout=timeout)
-                resp.raise_for_status()
-                img = Image.open(BytesIO(resp.content)).convert("RGBA")
-                _save_cache_atomic(resp.content)
-                _last_good = img
-                return _last_good
+                headers = {}
+                etag = None if force else _cached_etag()
+                if etag and CACHE_PATH.exists():
+                    headers["If-None-Match"] = etag
+                resp = requests.get(CLOUD_URL, timeout=timeout, headers=headers)
+                if resp.status_code == 304:
+                    # Server copy unchanged: the cache IS the latest data,
+                    # however old its download date.
+                    cached = _load_cache()
+                    if cached is not None:
+                        _last_good = cached
+                        return _last_good
+                else:
+                    resp.raise_for_status()
+                    img = Image.open(BytesIO(resp.content)).convert("RGBA")
+                    _save_cache_atomic(resp.content, resp.headers.get("ETag"))
+                    _last_good = img
+                    return _last_good
             except Exception:
                 pass  # fall through to the fallbacks below
 
-        # Refresh failed or skipped: last known good beats nothing.
+        # Refresh failed or skipped: a still-fresh cache, then last known
+        # good, beats nothing.
         if _last_good is not None:
             return _last_good
 

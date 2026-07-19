@@ -726,6 +726,71 @@ class MoonPanel(_SettingsPanel):
         return ", ".join(parts) if parts else "off"
 
 
+class CloudExtrasPanel(_SettingsPanel):
+    """Fork additions to the Clouds layer's Advanced popup: download
+    cadence and the check-on-every-render option."""
+
+    def __init__(self, settings: dict, on_change: Callable[[], None]):
+        super().__init__(settings, on_change)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        box = QGroupBox("Downloading")
+        form = QFormLayout(box)
+
+        self.refresh_combo = QComboBox()
+        for label, minutes in [("Every 30 minutes", 30),
+                                ("Every hour", 60),
+                                ("Every 2 hours", 120),
+                                ("Every 3 hours (source cadence)", 180),
+                                ("Every 6 hours", 360)]:
+            self.refresh_combo.addItem(label, userData=minutes)
+        self.refresh_combo.setToolTip(
+            "How old the downloaded cloud image may get before a refresh "
+            "is attempted. Expiry asks the server first whether the image "
+            "actually changed (a ~1 KB check), so shorter intervals don't "
+            "re-download the full ~7 MB unless there's new data. The "
+            "source itself publishes roughly every 3 hours.")
+        self.refresh_combo.currentIndexChanged.connect(self._changed)
+        form.addRow("Refresh when older than:", self.refresh_combo)
+
+        self.check_on_render_check = QCheckBox(
+            "Check for newer cloud data on every render")
+        self.check_on_render_check.setToolTip(
+            "Each render asks the server whether the cloud image changed "
+            "(a ~1 KB fingerprint check; rate-limited to once per 2 "
+            "minutes). The full image is only downloaded when it really "
+            "is new, so clouds appear the moment the source publishes "
+            "instead of when the refresh interval happens to expire.")
+        self.check_on_render_check.toggled.connect(self._changed)
+        form.addRow(self.check_on_render_check)
+        layout.addWidget(box)
+
+    def _write_settings(self) -> None:
+        s = self.settings
+        s["cloud_refresh_minutes"] = self.refresh_combo.currentData()
+        s["cloud_check_on_render"] = self.check_on_render_check.isChecked()
+
+    def load_from_settings(self) -> None:
+        s = self.settings
+        self._loading = True
+        try:
+            minutes = int(s.get("cloud_refresh_minutes", 180))
+            idx = self.refresh_combo.findData(minutes)
+            if idx < 0:
+                # A hand-edited value not in the presets: closest preset.
+                options = [self.refresh_combo.itemData(i)
+                           for i in range(self.refresh_combo.count())]
+                idx = options.index(min(options, key=lambda m: abs(m - minutes)))
+            self.refresh_combo.setCurrentIndex(idx)
+            self.check_on_render_check.setChecked(
+                bool(s.get("cloud_check_on_render", False)))
+        finally:
+            self._loading = False
+
+    def update_dependent(self) -> None:
+        pass
+
+
 class NightExtrasPanel(_SettingsPanel):
     """Fork additions to the Day/Night layer's Advanced popup."""
 

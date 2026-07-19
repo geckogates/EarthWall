@@ -42,8 +42,8 @@ from .gui_main_window import MainWindow, WALLPAPER_BASE, PREVIEW_OUTPUT, \
 from .gui_map_download import MapDownloadBox
 from .gui_power import DisplayPowerWatcher
 from .gui_view_tabs import (
-    LocationPanel, MoonPanel, NightExtrasPanel, PerformancePanel,
-    ProjectionTab, SkyPanel,
+    CloudExtrasPanel, LocationPanel, MoonPanel, NightExtrasPanel,
+    PerformancePanel, ProjectionTab, SkyPanel,
 )
 from .gui_worker import RenderWorker
 from .wallpaper import pick_next_wallpaper_path
@@ -153,6 +153,7 @@ class SettingsWindow(MainWindow):
         self.sky_panel = SkyPanel(self.settings, self._fork_changed)
         self.moon_panel = MoonPanel(self.settings, self._fork_changed)
         self.night_extras_panel = NightExtrasPanel(self.settings, self._fork_changed)
+        self.cloud_extras_panel = CloudExtrasPanel(self.settings, self._fork_changed)
         self.performance_panel = PerformancePanel(self.settings, self._fork_changed)
 
         # ---- Advanced popup dialogs -----------------------------------
@@ -160,7 +161,7 @@ class SettingsWindow(MainWindow):
             "Day & Night - Advanced", twilight_box, darkness_box,
             self.night_extras_panel)
         self._clouds_dialog = self._make_dialog(
-            "Clouds - Advanced", clouds_box)
+            "Clouds - Advanced", clouds_box, self.cloud_extras_panel)
         self._hazards_dialog = self._make_dialog(
             "Hazards - Advanced", hazards_box)
         self._weather_dialog = self._make_dialog(
@@ -448,7 +449,8 @@ class SettingsWindow(MainWindow):
         super()._load_settings_into_ui()
         for panel in (self.projection_tab, self.location_panel,
                       self.sky_panel, self.moon_panel,
-                      self.night_extras_panel, self.performance_panel):
+                      self.night_extras_panel, self.cloud_extras_panel,
+                      self.performance_panel):
             panel.load_from_settings()
         self.ui_layout_combo.blockSignals(True)
         idx = self.ui_layout_combo.findData(

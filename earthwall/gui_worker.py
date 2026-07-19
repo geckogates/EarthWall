@@ -144,7 +144,11 @@ class RenderWorker(QThread):
         try:
             cloud_layer = None
             if self.settings.get("live_clouds"):
-                cloud_layer = clouds_module.get_cloud_layer()
+                cloud_layer = clouds_module.get_cloud_layer(
+                    max_age=max(5, int(self.settings.get(
+                        "cloud_refresh_minutes", 180))) * 60,
+                    check_newer=bool(self.settings.get(
+                        "cloud_check_on_render", False)))
 
             weather_by_city = self._gather_weather()
 
