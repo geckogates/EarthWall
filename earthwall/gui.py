@@ -127,6 +127,23 @@ def main() -> None:
     window.pause_btn.toggled.connect(pause_action.setChecked)
 
     menu.addSeparator()
+
+    def _relaunch() -> None:
+        """Start a fresh EarthWall process (which re-imports all code
+        from disk) and quit this one. Settings are already persisted on
+        every change, so nothing is lost across the swap."""
+        import subprocess
+        window.shutdown()
+        subprocess.Popen(
+            [sys.executable, "-m", "earthwall.gui"],
+            cwd=str(Path(__file__).resolve().parent.parent))
+        app.quit()
+
+    # Dev convenience: after editing the source, one click picks up the
+    # changes - a plain relaunch, nothing clever, so it's always safe.
+    restart_action = menu.addAction("Restart (reload code changes)")
+    restart_action.triggered.connect(lambda: _relaunch())
+
     # Escape hatch between the two settings-window layouts. Lives in the
     # tray (not the window) so it's reachable from BOTH layouts - the
     # upstream window has no fork controls, so without this, switching to
@@ -136,15 +153,10 @@ def main() -> None:
         else "Switch to upstream settings layout")
 
     def _switch_layout() -> None:
-        import subprocess
         s = settings_module.load_settings()
         s["ui_layout"] = "fork" if use_classic else "classic"
         settings_module.save_settings(s)
-        window.shutdown()
-        subprocess.Popen(
-            [sys.executable, "-m", "earthwall.gui"],
-            cwd=str(Path(__file__).resolve().parent.parent))
-        app.quit()
+        _relaunch()
 
     switch_action.triggered.connect(lambda: _switch_layout())
 
