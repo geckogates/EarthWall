@@ -1430,9 +1430,11 @@ def _render_map_image(width: int, height: int, cities: list[dict],
                       and not fill_screen)
     pan_y = 0.0
     if center_lat != 0.0:
-        if v["straight_equator"]:
-            # Pan, don't tilt: center the latitude by sliding the view up
-            # the projection's normal aspect - the equator stays straight.
+        # "Straight equator" pans instead of tilting - sensible for flat
+        # projections (the map stays unwarped), but on the globe panning
+        # just slides the disc off-center and crops it, so the globe
+        # always rotates to keep the target latitude centered.
+        if v["straight_equator"] and proj.id != "globe":
             result = proj.forward(0.0, math.radians(center_lat))
             if result is not None:
                 pan_y = max(-proj.half_h, min(proj.half_h, result[1]))

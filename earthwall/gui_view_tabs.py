@@ -528,6 +528,12 @@ class LocationPanel(_SettingsPanel):
         self.rotation_speed_label.setEnabled(rotating)
         self.rotation_speed_spin.setEnabled(rotating)
 
+        # The globe ignores "straight equator": panning a sphere just
+        # slides the disc off-center and crops it, so it always rotates
+        # to the target latitude instead.
+        on_globe = self.settings.get("projection") in ("globe", "globe_antipode")
+        self.straight_equator_check.setEnabled(not on_globe)
+
         if mode in _VIEWPOINT_MODES:
             body = mode[len("view_"):]
             lat, lon, dist_km = planets_module.viewpoint(body)
