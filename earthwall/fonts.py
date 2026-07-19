@@ -15,7 +15,9 @@ bitmap font. Rendering never fails just because a font is missing.
 """
 from __future__ import annotations
 
+import os
 import re
+import sys
 from functools import lru_cache
 from pathlib import Path
 
@@ -29,6 +31,38 @@ _FONT_DIRS = [
     str(Path.home() / ".fonts"),
     str(Path.home() / ".local/share/fonts"),
 ]
+if sys.platform == "win32":
+    _FONT_DIRS += [
+        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     r"Microsoft\Windows\Fonts"),  # per-user installs
+    ]
+
+# The classic Windows core fonts don't follow the Family-Style.ttf naming
+# convention the filename parser understands (arialbd.ttf, segoeuib.ttf,
+# ...), so they're registered explicitly by filename instead.
+_WINDOWS_CORE_FONTS = {
+    "Segoe UI": {"Regular": "segoeui.ttf", "Bold": "segoeuib.ttf",
+                  "Italic": "segoeuii.ttf", "BoldItalic": "segoeuiz.ttf"},
+    "Arial": {"Regular": "arial.ttf", "Bold": "arialbd.ttf",
+               "Italic": "ariali.ttf", "BoldItalic": "arialbi.ttf"},
+    "Calibri": {"Regular": "calibri.ttf", "Bold": "calibrib.ttf",
+                 "Italic": "calibrii.ttf", "BoldItalic": "calibriz.ttf"},
+    "Verdana": {"Regular": "verdana.ttf", "Bold": "verdanab.ttf",
+                 "Italic": "verdanai.ttf", "BoldItalic": "verdanaz.ttf"},
+    "Tahoma": {"Regular": "tahoma.ttf", "Bold": "tahomabd.ttf"},
+    "Georgia": {"Regular": "georgia.ttf", "Bold": "georgiab.ttf",
+                 "Italic": "georgiai.ttf", "BoldItalic": "georgiaz.ttf"},
+    "Times New Roman": {"Regular": "times.ttf", "Bold": "timesbd.ttf",
+                         "Italic": "timesi.ttf", "BoldItalic": "timesbi.ttf"},
+    "Trebuchet MS": {"Regular": "trebuc.ttf", "Bold": "trebucbd.ttf",
+                      "Italic": "trebucit.ttf", "BoldItalic": "trebucbi.ttf"},
+    "Consolas": {"Regular": "consola.ttf", "Bold": "consolab.ttf",
+                  "Italic": "consolai.ttf", "BoldItalic": "consolaz.ttf"},
+    "Courier New": {"Regular": "cour.ttf", "Bold": "courbd.ttf",
+                     "Italic": "couri.ttf", "BoldItalic": "courbi.ttf"},
+    "Impact": {"Regular": "impact.ttf"},
+}
 
 # Curated list of families to surface in the picker, in preference order.
 # Others are still discoverable via full-name entry, but this keeps the
@@ -41,6 +75,12 @@ _PREFERRED_FAMILIES = [
     "Cantarell", "Carlito", "Caladea",
     "FreeSans", "FreeSerif", "FreeMono",
 ]
+if sys.platform == "win32":
+    _PREFERRED_FAMILIES = [
+        "Segoe UI", "Arial", "Calibri", "Verdana", "Tahoma",
+        "Georgia", "Times New Roman", "Trebuchet MS", "Consolas",
+        "Courier New",
+    ] + _PREFERRED_FAMILIES
 
 STYLES = ["Regular", "Bold", "Italic", "BoldItalic"]
 
@@ -103,6 +143,13 @@ def _scan_fonts() -> dict[str, dict[str, str]]:
         base_path = Path(base)
         if not base_path.exists():
             continue
+        # Windows core fonts first: their filenames (arialbd.ttf, ...)
+        # defeat the generic parser below, so register them explicitly.
+        for family, styles in _WINDOWS_CORE_FONTS.items():
+            for style, filename in styles.items():
+                path = base_path / filename
+                if path.exists():
+                    families.setdefault(family, {}).setdefault(style, str(path))
         for ttf in base_path.rglob("*.ttf"):
             parsed = _parse_font_filename(ttf)
             if not parsed:
@@ -137,7 +184,8 @@ def available_styles(family: str) -> list[str]:
 def _fallback_font_path() -> str | None:
     """Absolute last-resort: any sans-ish font we can find, for use when
     the user's chosen family isn't installed at all."""
-    for family in ("DejaVu Sans", "Liberation Sans", "Noto Sans", "FreeSans"):
+    for family in ("DejaVu Sans", "Liberation Sans", "Noto Sans", "FreeSans",
+                    "Segoe UI", "Arial", "Calibri", "Tahoma", "Verdana"):
         fonts = _scan_fonts().get(family, {})
         for style in ("Regular", "Bold"):
             if style in fonts:
@@ -169,12 +217,23 @@ def resolve(family: str, style: str, size: int) -> ImageFont.FreeTypeFont:
         path = _fallback_font_path()
 
     if path is None:
-        return ImageFont.load_default()
+        return _default_font(size)
 
     try:
         return ImageFont.truetype(path, size)
     except (OSError, ValueError):
+        return _default_font(size)
+
+
+def _default_font(size: int):
+    """PIL's built-in font as the true last resort - sized, where the
+    Pillow version allows it (>= 10.1 ships a scalable embedded font;
+    older versions return the fixed ~10px bitmap font, which is what made
+    labels unreadably small when no system font was found at all)."""
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
         return ImageFont.load_default()
 
 
-DEFAULT_FAMILY = "DejaVu Sans"
+DEFAULT_FAMILY = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"

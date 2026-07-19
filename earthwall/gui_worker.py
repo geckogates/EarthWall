@@ -48,6 +48,7 @@ def view_from_settings(s: dict) -> dict:
         "show_moon_marker": s.get("show_moon_marker", False),
         "resize_filter": s.get("resize_filter", "lanczos"),
         "warp_sampling": s.get("warp_sampling", "bilinear"),
+        "text_scale": s.get("marker_text_scale", 1.0),
     }
 
 

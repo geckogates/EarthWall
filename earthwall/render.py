@@ -337,7 +337,8 @@ def _apply_clouds(base: Image.Image, cloud_layer: Image.Image, center_lon: float
 
 def _draw_hazards(img: Image.Image, xy_fn,
                   earthquakes: list | None, hurricanes: list | None,
-                  style: dict | None = None) -> Image.Image:
+                  style: dict | None = None,
+                  text_scale: float = 1.0) -> Image.Image:
     """Draw earthquake and tropical-cyclone overlays on the map.
 
     `xy_fn(lon, lat)` maps coordinates to canvas pixels, returning None
@@ -389,7 +390,7 @@ def _draw_hazards(img: Image.Image, xy_fn,
                 _draw_hazard_label(
                     draw, f"{mag:.1f}", x + r + max(2, r // 3), y - r,
                     fill=eq_mag_color,
-                    size=max(10, int((w / 150) * eq_mag_size)))
+                    size=max(10, int((w / 150) * eq_mag_size * text_scale)))
         except Exception:
             continue
 
@@ -406,7 +407,8 @@ def _draw_hazards(img: Image.Image, xy_fn,
             _draw_one_storm(draw, s, w, h, xy_fn,
                             size_mult=hur_size_mult, shape=hur_shape,
                             color_mode=hur_color_mode, custom_color=hur_custom,
-                            show_name=hur_show_name, show_track=hur_show_track)
+                            show_name=hur_show_name, show_track=hur_show_track,
+                            text_scale=text_scale)
         except Exception:
             continue
 
@@ -504,7 +506,8 @@ def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
                     xy_fn, size_mult: float = 1.0,
                     shape: str = "spiral", color_mode: str = "category",
                     custom_color: tuple = (233, 30, 160, 250),
-                    show_name: bool = True, show_track: bool = True) -> None:
+                    show_name: bool = True, show_track: bool = True,
+                    text_scale: float = 1.0) -> None:
     rank = storm.get("cat_rank", 0)
     color = (custom_color if color_mode == "custom"
              else _CYCLONE_COLORS.get(rank, (200, 200, 200, 235)))
@@ -553,7 +556,7 @@ def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
         if label:
             _draw_hazard_label(draw, label, cx + r + 4, cy - r,
                                fill=(255, 255, 255, 240),
-                               size=max(11, int(w / 130)))
+                               size=max(11, int(w / 130 * text_scale)))
 
 
 def _lonlat_to_xy(lon: float, lat: float, width: int, height: int, center_lon: float) -> tuple[int, int]:
@@ -785,7 +788,8 @@ def _draw_marker_shape(draw: ImageDraw.ImageDraw, x: int, y: int, r: int,
 
 def _draw_city_markers(img: Image.Image, cities: list[dict], now_utc: datetime,
                         xy_fn, temp_units: str = "C",
-                        weather_by_city: dict | None = None) -> Image.Image:
+                        weather_by_city: dict | None = None,
+                        text_scale: float = 1.0) -> Image.Image:
     """Draw a labeled marker for each city.
 
     `xy_fn(lon, lat)` maps coordinates to canvas pixels, returning None
@@ -810,7 +814,10 @@ def _draw_city_markers(img: Image.Image, cities: list[dict], now_utc: datetime,
     weather_by_city = weather_by_city or {}
     draw = ImageDraw.Draw(img, "RGBA")
     w, h = img.size
-    base_font_size = max(11, w // 220)
+    # Marker dots keep the unscaled size; only label text follows the
+    # global text-size setting (on top of any per-city label_scale).
+    marker_base_size = max(11, w // 220)
+    base_font_size = max(8, int(round(marker_base_size * text_scale)))
     placed_boxes: list[tuple[int, int, int, int]] = []
 
     def _overlaps(box: tuple[int, int, int, int]) -> bool:
@@ -830,7 +837,7 @@ def _draw_city_markers(img: Image.Image, cities: list[dict], now_utc: datetime,
         color = tuple(city.get("color", (255, 210, 60)))
         marker_style = city.get("marker_style", "dot")
         size_mult = float(city.get("marker_size", 1.0))
-        marker_r = max(3, int((base_font_size // 3) * size_mult))
+        marker_r = max(3, int((marker_base_size // 3) * size_mult))
         _draw_marker_shape(draw, x, y, marker_r, color, marker_style)
 
         weather_reading = weather_by_city.get(i)
@@ -987,6 +994,9 @@ DEFAULT_VIEW = {
     "show_moon_marker": False,
     "resize_filter": "lanczos",
     "warp_sampling": "bilinear",
+    # Multiplies the text size of city labels, earthquake magnitude
+    # numbers, and storm names (markers/glyphs keep their own size).
+    "text_scale": 1.0,
 }
 
 
@@ -1562,11 +1572,12 @@ def _render_map_image(width: int, height: int, cities: list[dict],
     # opaque cloud) but below city markers (so your labelled cities stay
     # legible on top).
     final = _draw_hazards(final, xy_fn, earthquakes, hurricanes,
-                          hazard_style)
+                          hazard_style, text_scale=v["text_scale"])
 
     final = _draw_city_markers(final, cities, when.astimezone(),
                                 xy_fn, temp_units=temp_units,
-                                weather_by_city=weather_by_city)
+                                weather_by_city=weather_by_city,
+                                text_scale=v["text_scale"])
 
     if v["show_sun_marker"] or v["show_moon_marker"]:
         if moon_lat is None:

@@ -151,6 +151,9 @@ def main() -> None:
                          help="Icon at the point directly under the sun.")
     parser.add_argument("--show-moon-marker", action="store_true",
                          help="Icon at the point directly under the moon.")
+    parser.add_argument("--text-scale", type=float, default=1.0,
+                         help="Text size multiplier for city labels, quake "
+                              "magnitudes, and storm names (0.5-3.0).")
     parser.add_argument("--span", action="store_true",
                          help="Render across all monitors combined and set the "
                               "wallpaper in spanned mode (Windows/GNOME/Cinnamon).")
@@ -193,6 +196,7 @@ def main() -> None:
         "moon_glow_intensity": args.moon_glow_intensity,
         "show_sun_marker": args.show_sun_marker,
         "show_moon_marker": args.show_moon_marker,
+        "text_scale": args.text_scale,
     }
 
     def render_once(alternate: bool = False) -> None:

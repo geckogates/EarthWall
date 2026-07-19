@@ -282,13 +282,32 @@ class SettingsWindow(MainWindow):
         loc_layout = QVBoxLayout(loc_page)
         loc_layout.addWidget(self.location_panel)
         cities_box = QGroupBox("Cities")
-        cities_row = QHBoxLayout(cities_box)
+        cities_layout = QVBoxLayout(cities_box)
+        cities_row = QHBoxLayout()
         self.cities_summary = QLabel("")
         cities_row.addWidget(self.cities_summary, stretch=1)
         manage_cities_btn = QPushButton("Manage Cities…")
         manage_cities_btn.clicked.connect(lambda: (
             self._cities_dialog.exec(), self._refresh_city_summary()))
         cities_row.addWidget(manage_cities_btn)
+        cities_layout.addLayout(cities_row)
+
+        from PySide6.QtWidgets import QSlider
+        text_row = QHBoxLayout()
+        text_row.addWidget(QLabel("Marker text size:"))
+        self.text_scale_slider = QSlider(Qt.Horizontal)
+        self.text_scale_slider.setRange(50, 300)  # 0.5x - 3.0x
+        self.text_scale_slider.setToolTip(
+            "Scales the text of city labels, earthquake magnitude numbers, "
+            "and storm names on the wallpaper. Marker dots and glyphs keep "
+            "their own size (per-city and per-hazard size controls still "
+            "apply on top).")
+        self.text_scale_slider.valueChanged.connect(self._on_text_scale_changed)
+        text_row.addWidget(self.text_scale_slider, stretch=1)
+        self.text_scale_value = QLabel("100%")
+        self.text_scale_value.setMinimumWidth(44)
+        text_row.addWidget(self.text_scale_value)
+        cities_layout.addLayout(text_row)
         loc_layout.addWidget(cities_box)
         loc_layout.addStretch()
 
@@ -389,6 +408,13 @@ class SettingsWindow(MainWindow):
             "Takes effect next launch" if
             self.settings["ui_layout"] == "classic" else "")
 
+    def _on_text_scale_changed(self, value: int) -> None:
+        self.text_scale_value.setText(f"{value}%")
+        if self._initializing:
+            return
+        self.settings["marker_text_scale"] = value / 100.0
+        self._fork_changed()
+
     def _on_fork_maps_downloaded(self) -> None:
         self._refresh_map_list()
         self.location_panel.refresh_map_image()
@@ -457,6 +483,11 @@ class SettingsWindow(MainWindow):
             self.settings.get("ui_layout", "fork"))
         self.ui_layout_combo.setCurrentIndex(max(0, idx))
         self.ui_layout_combo.blockSignals(False)
+        self.text_scale_slider.blockSignals(True)
+        pct = int(round(float(self.settings.get("marker_text_scale", 1.0)) * 100))
+        self.text_scale_slider.setValue(pct)
+        self.text_scale_value.setText(f"{pct}%")
+        self.text_scale_slider.blockSignals(False)
         self._refresh_layer_status()
         self._refresh_city_summary()
 

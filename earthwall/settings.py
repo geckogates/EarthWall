@@ -119,6 +119,9 @@ DEFAULTS = {
     "moon_glow_intensity": 0.0,  # 0 = off; light the moon casts on the night side
     "show_sun_marker": False,  # icon at the point directly under the sun
     "show_moon_marker": False,  # icon at the point directly under the moon
+    # Text size multiplier for city labels, earthquake magnitude numbers,
+    # and storm names (0.5-3.0; markers/glyphs keep their own size).
+    "marker_text_scale": 1.0,
     # --- Advanced graphics (benchmark-tunable pipeline knobs) ---
     # Render this many times larger then downscale - supersampling anti-
     # aliasing for clean edges (globe limb etc.). 1.0 = off.
