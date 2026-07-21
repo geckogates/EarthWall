@@ -632,7 +632,13 @@ def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
     if center is None:
         return
     cx, cy = center
-    r = max(6, int((w / 130) + rank * max(2, w // 900)) * size_mult)
+    # int() must wrap the WHOLE expression (size_mult included) - PIL's
+    # draw.ellipse/arc reject a float `width=` argument outright, and
+    # int(...) * size_mult (size_mult a float, e.g. the default 1.0)
+    # produces a float again even though the inner term was cast. That
+    # gap is exactly why "ring"/"spiral" (which pass width=) silently
+    # failed to draw while "dot" (fill= only, no width=) still worked.
+    r = max(6, int(((w / 130) + rank * max(2, w // 900)) * size_mult))
 
     if shape == "dot":
         rr = max(3, r // 2)
