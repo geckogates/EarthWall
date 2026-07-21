@@ -65,6 +65,13 @@ DEFAULTS = {
         "hur_size": 1.0,
         "hur_show_name": True,
         "hur_show_track": True,
+        "hur_show_cone": False,   # forecast uncertainty cone
+        "hur_show_models": False, # individual model tracks ("noodles"/spaghetti)
+        # Core operational dynamical models (see hazards.MODEL_TRACK_CHOICES).
+        # Hardcoded rather than importing hazards.py here to keep this
+        # config module dependency-free; kept in sync with
+        # hazards.DEFAULT_MODEL_IDS.
+        "hur_model_ids": ["AVNO", "UKX", "CMC", "HWRF", "HMON", "NVGM"],
     },
     # --- Multi-monitor (Phase 2) ---
     # "mirror"      = same map image on every monitor (default, back-compat)

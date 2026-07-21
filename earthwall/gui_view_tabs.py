@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from . import hazards as hazards_module
 from . import maps as maps_module
 from . import planets as planets_module
 from . import projections as projections_module
@@ -789,6 +790,94 @@ class CloudExtrasPanel(_SettingsPanel):
 
     def update_dependent(self) -> None:
         pass
+
+
+class HazardExtrasPanel(_SettingsPanel):
+    """Fork additions to the Hazards layer's Advanced popup: the forecast
+    uncertainty cone and individual numerical-model tracks ("noodles").
+
+    These live nested one level down at settings["hazard_style"][...],
+    not at the top level - and upstream's own hazard-style handler (in
+    gui_main_window.py, for marker shape/colour/size) reads and writes
+    that SAME nested dict independently for its own keys. Both must
+    merge rather than clobber: every write here reads the current
+    hazard_style dict, updates only this panel's keys on a copy, and
+    writes the whole copy back - never replaces it with just this
+    panel's keys."""
+
+    def __init__(self, settings: dict, on_change: Callable[[], None]):
+        super().__init__(settings, on_change)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        cone_box = QGroupBox("Forecast cone")
+        cone_layout = QVBoxLayout(cone_box)
+        self.show_cone_check = QCheckBox(
+            "Show the forecast uncertainty cone")
+        self.show_cone_check.setToolTip(
+            "The NHC's own uncertainty cone around the forecast track - "
+            "the same shape shown on their official maps.")
+        self.show_cone_check.toggled.connect(self._changed)
+        cone_layout.addWidget(self.show_cone_check)
+        layout.addWidget(cone_box)
+
+        models_box = QGroupBox("Individual model tracks (noodles)")
+        models_layout = QVBoxLayout(models_box)
+        self.show_models_check = QCheckBox(
+            "Show individual numerical-model tracks (\"spaghetti\")")
+        self.show_models_check.setToolTip(
+            "The raw per-model guidance forecasters look at - GFS, "
+            "UKMET, etc - not just NHC's single consensus line. Each "
+            "model gets its own colour, with a small legend near the "
+            "storm. ECMWF isn't offered here - NHC doesn't publicly "
+            "redistribute it (a licensing restriction on their end, not "
+            "a gap in this app).")
+        self.show_models_check.toggled.connect(self._changed)
+        models_layout.addWidget(self.show_models_check)
+
+        note = QLabel("Models to show:")
+        note.setStyleSheet("color:#888;")
+        models_layout.addWidget(note)
+
+        self._model_checks: dict[str, QCheckBox] = {}
+        for model_id, label in hazards_module.MODEL_TRACK_CHOICES:
+            cb = QCheckBox(label)
+            r, g, b = hazards_module.MODEL_COLORS.get(model_id, (200, 200, 200))
+            cb.setStyleSheet(f"color: rgb({r},{g},{b});")
+            cb.toggled.connect(self._changed)
+            models_layout.addWidget(cb)
+            self._model_checks[model_id] = cb
+        layout.addWidget(models_box)
+
+    def _hazard_style(self) -> dict:
+        return dict(self.settings.get("hazard_style") or {})
+
+    def _write_settings(self) -> None:
+        st = self._hazard_style()
+        st["hur_show_cone"] = self.show_cone_check.isChecked()
+        st["hur_show_models"] = self.show_models_check.isChecked()
+        st["hur_model_ids"] = [m for m, cb in self._model_checks.items()
+                               if cb.isChecked()]
+        self.settings["hazard_style"] = st
+
+    def load_from_settings(self) -> None:
+        st = self._hazard_style()
+        self._loading = True
+        try:
+            self.show_cone_check.setChecked(bool(st.get("hur_show_cone", False)))
+            self.show_models_check.setChecked(bool(st.get("hur_show_models", False)))
+            enabled = set(st.get("hur_model_ids")
+                         or [m for m, _ in hazards_module.MODEL_TRACK_CHOICES])
+            for model_id, cb in self._model_checks.items():
+                cb.setChecked(model_id in enabled)
+        finally:
+            self._loading = False
+        self.update_dependent()
+
+    def update_dependent(self) -> None:
+        models_on = self.show_models_check.isChecked()
+        for cb in self._model_checks.values():
+            cb.setEnabled(models_on)
 
 
 class NightExtrasPanel(_SettingsPanel):

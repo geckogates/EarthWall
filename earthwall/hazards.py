@@ -6,9 +6,14 @@ Optional map overlays for live natural-hazard data:
   magnitude/period bucket matches one exactly (fastest, ~1 min fresh),
   and fall back to the parameterised FDSN query for arbitrary
   magnitude+window combinations.
-- Active tropical cyclones (hurricanes/typhoons) from NOAA's National
-  Hurricane Center CurrentStorms.json index plus the per-storm Cc best-
-  track / forecast GeoJSON the NHC map itself renders from.
+- Active tropical cyclones (hurricanes/typhoons/depressions) from NOAA's
+  National Hurricane Center CurrentStorms.json index, plus three optional
+  extras fetched per storm: the official forecast track and uncertainty
+  cone (GeoJSON from NHC's public ArcGIS map service - the same data
+  their own interactive map renders from) and individual numerical-model
+  "spaghetti" tracks (from NHC's public ATCF aid-deck feed - the raw
+  per-model guidance forecasters look at, not just the single consensus
+  line).
 
 Robustness rules mirror clouds.py / weather.py (learned the hard way):
 
@@ -30,6 +35,7 @@ renderer simply draws no hazard markers.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import threading
@@ -331,9 +337,11 @@ def _parse_storms(data: dict) -> list:
                 "basin": s.get("basin") or "",
                 "movement": s.get("movement") or "",
                 "pressure_mb": _to_float(s.get("pressure")),
-                # Best-track / forecast geometry URLs if the feed provides
-                # them - used to draw the storm's path when available.
-                "track_url": _find_track_url(s),
+                # NHC's per-storm slot id (e.g. "AT2"), used to look up
+                # its forecast track/cone on the ArcGIS service below -
+                # NOT a URL itself, CurrentStorms.json only links to
+                # shapefile/KMZ downloads, never GeoJSON directly.
+                "bin_number": s.get("binNumber") or "",
             })
         except Exception:
             continue
@@ -359,25 +367,6 @@ def _parse_coord(v) -> float | None:
         return sign * float(s)
     except (ValueError, IndexError):
         return None
-
-
-def _find_track_url(storm: dict) -> str | None:
-    """Look for a GeoJSON track/forecast URL in the storm record. NHC
-    nests these under a few different keys depending on product; we try
-    the common ones and accept the first that looks like GeoJSON."""
-    candidates = []
-    for key in ("track", "forecastTrack", "trackCone", "geojson"):
-        v = storm.get(key)
-        if isinstance(v, str):
-            candidates.append(v)
-        elif isinstance(v, dict):
-            for vv in v.values():
-                if isinstance(vv, str):
-                    candidates.append(vv)
-    for c in candidates:
-        if c.lower().endswith(".geojson") or "geojson" in c.lower():
-            return c
-    return None
 
 
 def get_hurricanes(force: bool = False, ttl: float | None = None) -> list:
@@ -412,25 +401,288 @@ def get_hurricanes(force: bool = False, ttl: float | None = None) -> list:
         return storms
 
 
-def fetch_track_points(track_url: str) -> list:
-    """Fetch a storm's track GeoJSON and return a list of (lon, lat)
-    points for the line. Best-effort; empty on failure."""
+# ---- Forecast track / cone (official NHC line, not an individual model) --
+#
+# CurrentStorms.json only links to shapefile/KMZ downloads for these, never
+# GeoJSON - but the same data backing NHC's own interactive map is served
+# as GeoJSON from their public ArcGIS MapServer, keyed by the storm's slot
+# id ("AT2" etc, the `bin_number` field from _parse_storms). Layer ids are
+# resolved by NAME (cached) rather than hardcoded, so this keeps working
+# even if NOAA renumbers the service.
+
+_ARCGIS_BASE = ("https://mapservices.weather.noaa.gov/tropical/rest/services/"
+                "tropical/NHC_tropical_weather/MapServer")
+_TRACK_TTL = 20 * 60          # roughly the advisory cadence
+_LAYER_MAP_TTL = 6 * 60 * 60  # the service's layer structure barely changes
+
+
+def _geo_cache_file(key: str) -> Path:
+    safe = key.replace("/", "_").replace(":", "_").replace(" ", "_")
+    return CACHE_DIR / f"hazgeo_{safe}.json"
+
+
+def _load_geo_cache(key: str, ttl: float):
+    path = _geo_cache_file(key)
     try:
-        r = requests.get(track_url, timeout=15,
+        if not path.exists():
+            return None
+        if time.time() - path.stat().st_mtime > ttl:
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _load_geo_cache_any_age(key: str):
+    """Ignores staleness - used as the last-resort fallback when a fresh
+    fetch fails, same graceful-degradation philosophy as clouds.py."""
+    try:
+        with open(_geo_cache_file(key), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _save_geo_cache(key: str, data) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = _geo_cache_file(key)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _load_layer_map() -> dict:
+    """{layer name: layer id} for the whole NHC tropical MapServer."""
+    key = "arcgis_layers"
+    cached = _load_geo_cache(key, _LAYER_MAP_TTL)
+    if cached is not None:
+        return cached
+    try:
+        r = requests.get(_ARCGIS_BASE, params={"f": "json"}, timeout=15,
                          headers={"User-Agent": "EarthWall/1.0"})
         r.raise_for_status()
         data = r.json()
-        pts: list[tuple[float, float]] = []
-        for feat in (data.get("features") or []):
-            geom = feat.get("geometry") or {}
-            gtype = geom.get("type")
-            coords = geom.get("coordinates") or []
-            if gtype == "LineString":
-                for c in coords:
-                    if len(c) >= 2:
-                        pts.append((float(c[0]), float(c[1])))
-            elif gtype == "Point" and len(coords) >= 2:
-                pts.append((float(coords[0]), float(coords[1])))
-        return pts
+        mapping = {l["name"]: l["id"] for l in data.get("layers", [])
+                  if "name" in l and "id" in l}
+        if mapping:
+            _save_geo_cache(key, mapping)
+            return mapping
     except Exception:
+        pass
+    return _load_geo_cache_any_age(key) or {}
+
+
+def _query_layer_geojson(layer_id: int) -> dict | None:
+    try:
+        r = requests.get(f"{_ARCGIS_BASE}/{layer_id}/query",
+                         params={"where": "1=1", "outFields": "*", "f": "geojson"},
+                         timeout=15, headers={"User-Agent": "EarthWall/1.0"})
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        return None
+
+
+def _fetch_line_layer(bin_number: str, suffix: str,
+                       ttl: float | None) -> list[tuple[float, float]]:
+    if not bin_number:
         return []
+    key = f"line_{bin_number}_{suffix}"
+    eff_ttl = _TRACK_TTL if ttl is None else max(0.0, float(ttl))
+    cached = _load_geo_cache(key, eff_ttl)
+    if cached is not None:
+        return [tuple(p) for p in cached]
+
+    layers = _load_layer_map()
+    lid = layers.get(f"{bin_number} {suffix}")
+    data = _query_layer_geojson(lid) if lid is not None else None
+    if data is None:
+        stale = _load_geo_cache_any_age(key)
+        return [tuple(p) for p in stale] if stale else []
+
+    pts: list[tuple[float, float]] = []
+    for feat in data.get("features", []):
+        geom = feat.get("geometry") or {}
+        gtype = geom.get("type")
+        coords = geom.get("coordinates") or []
+        if gtype == "LineString":
+            pts.extend((float(c[0]), float(c[1])) for c in coords if len(c) >= 2)
+        elif gtype == "MultiLineString":
+            for part in coords:
+                pts.extend((float(c[0]), float(c[1])) for c in part if len(c) >= 2)
+    _save_geo_cache(key, pts)
+    return pts
+
+
+def fetch_forecast_track(bin_number: str, ttl: float | None = None) -> list[tuple[float, float]]:
+    """Official NHC forecast track for one storm - the human forecaster's
+    single consensus line (NOT an individual model; see
+    fetch_model_tracks for those). [(lon, lat), ...]; empty on failure or
+    if the storm has no active forecast (e.g. post-tropical)."""
+    return _fetch_line_layer(bin_number, "Forecast Track", ttl)
+
+
+def fetch_forecast_cone(bin_number: str,
+                        ttl: float | None = None) -> list[list[tuple[float, float]]]:
+    """Forecast uncertainty cone as a list of polygon rings (each a list
+    of (lon, lat) points; normally just one ring). Empty on failure."""
+    if not bin_number:
+        return []
+    key = f"cone_{bin_number}"
+    eff_ttl = _TRACK_TTL if ttl is None else max(0.0, float(ttl))
+    cached = _load_geo_cache(key, eff_ttl)
+    if cached is not None:
+        return [[tuple(p) for p in ring] for ring in cached]
+
+    layers = _load_layer_map()
+    lid = layers.get(f"{bin_number} Forecast Cone")
+    data = _query_layer_geojson(lid) if lid is not None else None
+    if data is None:
+        stale = _load_geo_cache_any_age(key)
+        return [[tuple(p) for p in ring] for ring in stale] if stale else []
+
+    rings: list[list[tuple[float, float]]] = []
+    for feat in data.get("features", []):
+        geom = feat.get("geometry") or {}
+        if geom.get("type") == "Polygon":
+            for ring in geom.get("coordinates", []):
+                rings.append([(float(c[0]), float(c[1])) for c in ring if len(c) >= 2])
+    _save_geo_cache(key, rings)
+    return rings
+
+
+# ---- Individual model forecast tracks ("spaghetti" / noodles) -----------
+#
+# The official forecast track above is the human forecaster's single
+# consensus line. The raw numerical-model guidance behind that call - what
+# a real spaghetti plot shows - comes from NHC's public ATCF "aid deck"
+# feed instead: one gzipped text file per storm, refreshed every advisory
+# cycle, carrying every model's own track. ECMWF's deterministic run is
+# NOT in here (NHC doesn't publicly redistribute it - a licensing
+# restriction, not an oversight on our end), which is why it's absent from
+# the choices below and from most public spaghetti plots.
+ATCF_URL = "https://ftp.nhc.noaa.gov/atcf/aid_public/a{storm_id}.dat.gz"
+_MODEL_TTL = 20 * 60
+
+# (technique id, display label) for the core operational dynamical models -
+# the standard "spaghetti plot" set. Consensus/statistical/ensemble-member
+# aids (TVCN, SHIP, the 30 GEFS perturbations, ...) are deliberately left
+# out by default to keep the map readable; NHC's own single-line forecast
+# is drawn separately via fetch_forecast_track.
+MODEL_TRACK_CHOICES = [
+    ("AVNO", "GFS (US)"),
+    ("UKX", "UKMET (UK)"),
+    ("CMC", "Canadian (CMC)"),
+    ("HWRF", "HWRF (regional)"),
+    ("HMON", "HMON (regional)"),
+    ("NVGM", "NAVGEM (US Navy)"),
+]
+DEFAULT_MODEL_IDS = [m for m, _ in MODEL_TRACK_CHOICES]
+_ALL_KNOWN_MODEL_IDS = set(DEFAULT_MODEL_IDS)
+
+# Fixed per-model colours so the same model always reads as the same
+# colour across storms and renders (not randomised per run).
+MODEL_COLORS = {
+    "AVNO": (0, 200, 255),
+    "UKX": (255, 120, 255),
+    "CMC": (255, 210, 60),
+    "HWRF": (120, 255, 120),
+    "HMON": (255, 140, 60),
+    "NVGM": (200, 160, 255),
+}
+
+
+def _parse_atcf_latlon(v: str) -> float | None:
+    """ATCF encodes coordinates as tenths of a degree with no decimal
+    point plus a hemisphere letter, e.g. '260N' -> 26.0, '836W' -> -83.6."""
+    v = v.strip()
+    if not v:
+        return None
+    try:
+        sign = -1.0 if v[-1] in "SW" else 1.0
+        return sign * float(v[:-1]) / 10.0
+    except (ValueError, IndexError):
+        return None
+
+
+def _parse_model_tracks(raw_text: str,
+                        model_ids: set) -> dict[str, list[tuple[float, float]]]:
+    """Parse an ATCF a-deck file into {model_id: [(lon, lat), ...]}.
+
+    The file accumulates every advisory cycle for the whole storm, and
+    models don't all issue at the same synoptic hour (regional/ensemble
+    runs especially lag the main cycle) - so each requested model uses
+    ITS OWN most recent cycle rather than requiring one shared timestamp.
+    Only tau >= 0 (forecast) points are kept; negative tau rows are
+    analysis/best-track fixes, not guidance."""
+    rows: dict[str, list[tuple[str, int, float, float]]] = {}
+    for line in raw_text.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 8:
+            continue
+        tech = parts[4]
+        if tech not in model_ids:
+            continue
+        warntime = parts[2]
+        try:
+            tau = int(parts[5])
+        except ValueError:
+            continue
+        if tau < 0:
+            continue
+        lat = _parse_atcf_latlon(parts[6])
+        lon = _parse_atcf_latlon(parts[7])
+        if lat is None or lon is None:
+            continue
+        rows.setdefault(tech, []).append((warntime, tau, lat, lon))
+
+    tracks: dict[str, list[tuple[float, float]]] = {}
+    for tech, pts in rows.items():
+        latest = max(p[0] for p in pts)
+        seen_tau = set()
+        track: list[tuple[float, float]] = []
+        for wt, tau, lat, lon in sorted(
+                (p for p in pts if p[0] == latest), key=lambda p: p[1]):
+            if tau in seen_tau:
+                continue  # duplicate row for a different wind-radii quadrant
+            seen_tau.add(tau)
+            track.append((lon, lat))
+        if len(track) >= 2:
+            tracks[tech] = track
+    return tracks
+
+
+def fetch_model_tracks(storm_id: str, model_ids: list | None = None,
+                       ttl: float | None = None) -> dict[str, list[tuple[float, float]]]:
+    """Individual numerical-model forecast tracks ("noodles") for one
+    storm, keyed by technique id (see MODEL_TRACK_CHOICES). `storm_id` is
+    the `id` field from get_hurricanes() (e.g. "al022026"). Returns
+    {} on any failure; never raises."""
+    if not storm_id:
+        return {}
+    wanted = set(model_ids) if model_ids else set(DEFAULT_MODEL_IDS)
+    key = f"models_{storm_id}"
+    eff_ttl = _MODEL_TTL if ttl is None else max(0.0, float(ttl))
+
+    cached = _load_geo_cache(key, eff_ttl)
+    if cached is None:
+        try:
+            url = ATCF_URL.format(storm_id=storm_id)
+            r = requests.get(url, timeout=20, headers={"User-Agent": "EarthWall/1.0"})
+            r.raise_for_status()
+            raw = gzip.decompress(r.content).decode("ascii", errors="replace")
+            # Parse every model we know how to offer (not just the ones
+            # currently checked) so toggling a checkbox on/off never needs
+            # a re-download within the cache window.
+            parsed = _parse_model_tracks(raw, _ALL_KNOWN_MODEL_IDS)
+            _save_geo_cache(key, parsed)
+            cached = parsed
+        except Exception:
+            cached = _load_geo_cache_any_age(key) or {}
+
+    return {m: [tuple(p) for p in pts] for m, pts in cached.items() if m in wanted}

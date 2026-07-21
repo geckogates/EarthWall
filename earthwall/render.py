@@ -17,6 +17,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
 from .sun import subsolar_point
 from .moon import moon_phase, sublunar_point, illuminated_fraction
+from . import hazards as hazards_module
 from . import maps as maps_module
 from . import planets as planets_module
 from . import projections as projections_module
@@ -401,8 +402,16 @@ def _draw_hazards(img: Image.Image, xy_fn,
     hur_custom = _hex_rgba(st.get("hur_color", "#E91EA0"), 245)
     hur_show_name = bool(st.get("hur_show_name", True))
     hur_show_track = bool(st.get("hur_show_track", True))
+    hur_show_cone = bool(st.get("hur_show_cone", False))
+    hur_show_models = bool(st.get("hur_show_models", False))
+    hur_model_ids = st.get("hur_model_ids") or hazards_module.DEFAULT_MODEL_IDS
 
     for s in (hurricanes or []):
+        if hur_show_cone:
+            try:
+                _draw_forecast_cone(draw, s.get("_cone_rings"), xy_fn, w)
+            except Exception:
+                pass
         try:
             _draw_one_storm(draw, s, w, h, xy_fn,
                             size_mult=hur_size_mult, shape=hur_shape,
@@ -411,6 +420,11 @@ def _draw_hazards(img: Image.Image, xy_fn,
                             text_scale=text_scale)
         except Exception:
             continue
+        if hur_show_models:
+            try:
+                _draw_model_tracks(draw, s, xy_fn, w, hur_model_ids, text_scale)
+            except Exception:
+                pass
 
     return Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
@@ -434,6 +448,9 @@ DEFAULT_HAZARD_STYLE = {
     "hur_size": 1.0,
     "hur_show_name": True,
     "hur_show_track": True,
+    "hur_show_cone": False,     # forecast uncertainty cone (opt-in, visually heavy)
+    "hur_show_models": False,   # individual model tracks ("noodles"/spaghetti)
+    "hur_model_ids": list(hazards_module.DEFAULT_MODEL_IDS),
 }
 
 
@@ -502,6 +519,99 @@ _CYCLONE_COLORS = {
 }
 
 
+def _draw_wrapped_polyline(draw: "ImageDraw.ImageDraw", lonlat_points: list,
+                           xy_fn, canvas_w: int, fill: tuple, width: int) -> None:
+    """Draw a polyline of (lon, lat) points through xy_fn, breaking
+    wherever a point is invisible in the current projection (the far
+    side of a globe) or wherever the projected x jumps by more than half
+    the canvas width (the antimeridian wrap) - without this, either case
+    would otherwise draw a long false streak across the whole map."""
+    pts = [xy_fn(lon, lat) for lon, lat in lonlat_points]
+    seg = [p for p in pts[:1] if p is not None]
+    for prev, cur in zip(pts, pts[1:]):
+        if cur is None or prev is None or abs(cur[0] - prev[0]) > canvas_w / 2:
+            if len(seg) >= 2:
+                draw.line(seg, fill=fill, width=width)
+            seg = [] if cur is None else [cur]
+        else:
+            seg.append(cur)
+    if len(seg) >= 2:
+        draw.line(seg, fill=fill, width=width)
+
+
+def _draw_forecast_cone(draw: "ImageDraw.ImageDraw", rings: list | None,
+                        xy_fn, canvas_w: int) -> None:
+    """Fill + outline the NHC forecast-uncertainty-cone polygon ring(s).
+    A ring is skipped entirely (rather than drawn corrupted) if too many
+    of its points fail to project (mostly off-canvas / far side of a
+    globe view) or if it appears to cross the antimeridian - splitting a
+    filled polygon cleanly across the dateline is real geometry work
+    that isn't worth it for how rarely an NHC cone (Atlantic/E-Pacific/
+    C-Pacific only) actually approaches 180°."""
+    for ring in rings or []:
+        if len(ring) < 3:
+            continue
+        pts = [xy_fn(lon, lat) for lon, lat in ring]
+        valid = [p for p in pts if p is not None]
+        if len(valid) < 3 or len(valid) < 0.9 * len(pts):
+            continue
+        wraps = any(a is not None and b is not None
+                    and abs(b[0] - a[0]) > canvas_w / 2
+                    for a, b in zip(pts, pts[1:]))
+        if wraps:
+            continue
+        draw.polygon(valid, fill=(235, 235, 235, 65))
+        draw.line(valid + [valid[0]], fill=(235, 235, 235, 190),
+                  width=max(1, canvas_w // 700))
+
+
+def _draw_model_tracks(draw: "ImageDraw.ImageDraw", storm: dict, xy_fn,
+                       canvas_w: int, model_ids: list, text_scale: float = 1.0) -> None:
+    """Draw each requested model's raw forecast track ("noodles"/
+    spaghetti) in a fixed per-model colour, plus a small legend near the
+    storm so the colours are identifiable without opening settings."""
+    tracks = storm.get("_model_tracks") or {}
+    if not tracks:
+        return
+    drawn = []
+    for model_id in model_ids:
+        pts = tracks.get(model_id)
+        if not pts or len(pts) < 2:
+            continue
+        color = hazards_module.MODEL_COLORS.get(model_id, (200, 200, 200))
+        _draw_wrapped_polyline(draw, pts, xy_fn, canvas_w, fill=(*color, 205),
+                               width=max(1, canvas_w // 1600))
+        drawn.append((model_id, color))
+    if not drawn:
+        return
+
+    center = xy_fn(storm["lon"], storm["lat"])
+    if center is None:
+        return
+    cx, cy = center
+    font_size = max(9, int(canvas_w / 190 * text_scale))
+    font = _load_font(font_size)
+    swatch_w = max(10, font_size)
+    line_h = font_size + 3
+    pad = 4
+    # Below-left of the glyph by default - the name/category label from
+    # _draw_one_storm sits to the upper-right, so this rarely collides.
+    box_w = int(max((draw.textlength(m, font=font) for m, _ in drawn),
+                    default=40) + swatch_w + pad * 3)
+    box_h = line_h * len(drawn) + pad * 2
+    lx = cx - swatch_w - box_w // 2
+    ly = cy + max(10, canvas_w // 100)
+    draw.rounded_rectangle([lx, ly, lx + box_w, ly + box_h], radius=4,
+                           fill=(10, 10, 15, 150))
+    for i, (model_id, color) in enumerate(drawn):
+        yy = ly + pad + i * line_h
+        draw.line([lx + pad, yy + font_size // 2,
+                   lx + pad + swatch_w, yy + font_size // 2],
+                  fill=(*color, 255), width=3)
+        draw.text((lx + pad + swatch_w + pad, yy), model_id,
+                  font=font, fill=(230, 230, 230, 255))
+
+
 def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
                     xy_fn, size_mult: float = 1.0,
                     shape: str = "spiral", color_mode: str = "category",
@@ -515,20 +625,8 @@ def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
     # Track polyline first, so the glyph sits on top of it.
     track = storm.get("_track_points") or []
     if show_track and len(track) >= 2:
-        pts = [xy_fn(lon, lat) for lon, lat in track]
-        # Break the line where it wraps the antimeridian (or where a
-        # point falls on the projection's far side) to avoid a long
-        # streak across the whole map.
-        seg = [p for p in pts[:1] if p is not None]
-        for prev, cur in zip(pts, pts[1:]):
-            if cur is None or prev is None or abs(cur[0] - prev[0]) > w / 2:
-                if len(seg) >= 2:
-                    draw.line(seg, fill=(255, 255, 255, 150), width=max(1, w // 1400))
-                seg = [] if cur is None else [cur]
-            else:
-                seg.append(cur)
-        if len(seg) >= 2:
-            draw.line(seg, fill=(255, 255, 255, 150), width=max(1, w // 1400))
+        _draw_wrapped_polyline(draw, track, xy_fn, w,
+                               fill=(255, 255, 255, 150), width=max(1, w // 1400))
 
     center = xy_fn(storm["lon"], storm["lat"])
     if center is None:

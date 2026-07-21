@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .render import render
 from .wallpaper import set_wallpaper, detect_desktop
+from . import hazards as hazards_module
 from . import monitors as monitors_module
 from . import planets as planets_module
 from . import projections as projections_module
@@ -117,6 +118,19 @@ def main() -> None:
                               "telephoto, magnifies a distant Earth).")
     parser.add_argument("--show-hurricanes", action="store_true",
                          help="Mark active tropical cyclones (NOAA NHC feed).")
+    parser.add_argument("--show-hurricane-cone", action="store_true",
+                         help="Draw the NHC forecast uncertainty cone for "
+                              "active storms (with --show-hurricanes).")
+    parser.add_argument("--model-tracks", default=None, metavar="MODEL,MODEL,...",
+                         help="Draw individual numerical-model forecast "
+                              "tracks ('noodles'/spaghetti) for active "
+                              "storms, e.g. --model-tracks avno,ukx,cmc. "
+                              "Available: " +
+                              ", ".join(f"{m} ({label})" for m, label in
+                                       hazards_module.MODEL_TRACK_CHOICES) +
+                              ". ECMWF isn't available - NHC doesn't "
+                              "publicly redistribute it. Omit this flag "
+                              "for no model tracks.")
     parser.add_argument("--show-earthquakes", action="store_true",
                          help="Mark recent earthquakes (USGS feed).")
     parser.add_argument("--quake-min-mag", type=float, default=4.5,
@@ -210,17 +224,40 @@ def main() -> None:
         else:
             output = args.output
         hurricanes = None
+        hazard_style = None
         if args.show_hurricanes or args.center_mode == "storm":
-            from . import hazards
-            hurricanes = hazards.get_hurricanes()
+            hurricanes = hazards_module.get_hurricanes()
+            if args.show_hurricanes:
+                model_ids = None
+                if args.model_tracks:
+                    model_ids = [m.strip().upper() for m in
+                                args.model_tracks.split(",") if m.strip()]
+                hazard_style = {
+                    "hur_show_cone": args.show_hurricane_cone,
+                    "hur_show_models": bool(model_ids),
+                    "hur_model_ids": model_ids or hazards_module.DEFAULT_MODEL_IDS,
+                }
+                for storm in hurricanes or []:
+                    bin_no = storm.get("bin_number")
+                    if not bin_no:
+                        continue
+                    try:
+                        storm["_track_points"] = hazards_module.fetch_forecast_track(bin_no)
+                        if args.show_hurricane_cone:
+                            storm["_cone_rings"] = hazards_module.fetch_forecast_cone(bin_no)
+                        if model_ids:
+                            storm["_model_tracks"] = hazards_module.fetch_model_tracks(
+                                storm.get("id"), model_ids)
+                    except Exception:
+                        pass
         earthquakes = None
         if args.show_earthquakes:
-            from . import hazards
-            earthquakes = hazards.get_earthquakes(
+            earthquakes = hazards_module.get_earthquakes(
                 min_magnitude=args.quake_min_mag, period=args.quake_period)
         render(output, width, height, cities, when=datetime.now().astimezone(),
                center_lon=args.center_lon, view=view,
-               hurricanes=hurricanes, earthquakes=earthquakes)
+               hurricanes=hurricanes, earthquakes=earthquakes,
+               hazard_style=hazard_style)
         print(f"[earthwall] {datetime.now().strftime('%H:%M:%S')} rendered -> {output}")
         if not args.no_wallpaper:
             ok = set_wallpaper(output, desktop=args.desktop, spanned=args.span)

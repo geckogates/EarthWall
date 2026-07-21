@@ -172,13 +172,40 @@ class RenderWorker(QThread):
                 try:
                     from . import hazards as hazards_module
                     scan_min = self.settings.get("hazard_scan_minutes", 30)
-                    hurricanes = hazards_module.get_hurricanes(
-                        ttl=max(1, int(scan_min)) * 60)
-                    # Attach track geometry for any storm that offers it.
+                    ttl = max(1, int(scan_min)) * 60
+                    hurricanes = hazards_module.get_hurricanes(ttl=ttl)
+                    hstyle = self.settings.get("hazard_style") or {}
+                    show_track = hstyle.get("hur_show_track", True)
+                    show_cone = hstyle.get("hur_show_cone", False)
+                    show_models = hstyle.get("hur_show_models", False)
+                    model_ids = (hstyle.get("hur_model_ids")
+                                or hazards_module.DEFAULT_MODEL_IDS)
+                    # Attach forecast track/cone/model-track geometry per
+                    # storm - each fetch is independently best-effort so
+                    # one storm's failure never drops the others or the
+                    # markers themselves.
                     for storm in hurricanes or []:
-                        turl = storm.get("track_url")
-                        if turl:
-                            storm["_track_points"] = hazards_module.fetch_track_points(turl)
+                        bin_no = storm.get("bin_number")
+                        if not bin_no:
+                            continue
+                        if show_track:
+                            try:
+                                storm["_track_points"] = \
+                                    hazards_module.fetch_forecast_track(bin_no, ttl=ttl)
+                            except Exception:
+                                pass
+                        if show_cone:
+                            try:
+                                storm["_cone_rings"] = \
+                                    hazards_module.fetch_forecast_cone(bin_no, ttl=ttl)
+                            except Exception:
+                                pass
+                        if show_models:
+                            try:
+                                storm["_model_tracks"] = hazards_module.fetch_model_tracks(
+                                    storm.get("id"), model_ids, ttl=ttl)
+                            except Exception:
+                                pass
                 except Exception:
                     hurricanes = None
 
