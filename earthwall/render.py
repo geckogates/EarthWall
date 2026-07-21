@@ -612,6 +612,34 @@ def _draw_model_tracks(draw: "ImageDraw.ImageDraw", storm: dict, xy_fn,
                   font=font, fill=(230, 230, 230, 255))
 
 
+def _draw_storm_spiral(draw: "ImageDraw.ImageDraw", cx: int, cy: int,
+                       r: int, color: tuple) -> None:
+    """The classic tropical-cyclone glyph: two arms spiraling inward to
+    a central eye, tapering from thick at the outer end to thin near the
+    eye. (The previous "spiral" shape drew two 180-degree arcs sharing
+    one radius, which just traces a plain circle - no actual spiral -
+    hence this replacement.)"""
+    eye_r = max(2, int(r * 0.28))
+    arm_span_deg = 250
+    steps = 18
+    arm_width_outer = max(2, r // 4)
+    for arm_offset in (0, 180):
+        pts = []
+        for i in range(steps + 1):
+            t = i / steps
+            angle = math.radians(arm_offset + t * arm_span_deg)
+            radius = r - t * (r - eye_r * 1.15)
+            pts.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+        # PIL has no built-in variable-width polyline, so the taper is
+        # faked with progressively thinner segments toward the eye.
+        for i in range(steps):
+            frac = 1.0 - i / steps
+            width = max(1, round(arm_width_outer * (0.4 + 0.6 * frac)))
+            draw.line([pts[i], pts[i + 1]], fill=color, width=width, joint="curve")
+    draw.ellipse([cx - eye_r, cy - eye_r, cx + eye_r, cy + eye_r],
+                 fill=color, outline=(255, 255, 255, 230), width=1)
+
+
 def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
                     xy_fn, size_mult: float = 1.0,
                     shape: str = "spiral", color_mode: str = "category",
@@ -646,13 +674,8 @@ def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
     elif shape == "ring":
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color,
                      width=max(2, r // 4))
-    else:  # spiral (default): two curved arms + an eye
-        bbox = [cx - r, cy - r, cx + r, cy + r]
-        draw.arc(bbox, start=20, end=200, fill=color, width=max(2, r // 4))
-        draw.arc(bbox, start=200, end=380, fill=color, width=max(2, r // 4))
-        eye = max(2, r // 3)
-        draw.ellipse([cx - eye, cy - eye, cx + eye, cy + eye],
-                     fill=color, outline=(255, 255, 255, 230), width=1)
+    else:  # spiral (default)
+        _draw_storm_spiral(draw, cx, cy, r, color)
 
     # Name + category label beside the glyph.
     if show_name:
