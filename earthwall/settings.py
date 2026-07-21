@@ -72,6 +72,7 @@ DEFAULTS = {
         # config module dependency-free; kept in sync with
         # hazards.DEFAULT_MODEL_IDS.
         "hur_model_ids": ["AVNO", "UKX", "CMC", "HWRF", "HMON", "NVGM"],
+        "hur_show_model_labels": True,  # the colour-coded model-name legend
     },
     # --- Multi-monitor (Phase 2) ---
     # "mirror"      = same map image on every monitor (default, back-compat)

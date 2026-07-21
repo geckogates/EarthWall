@@ -835,6 +835,16 @@ class HazardExtrasPanel(_SettingsPanel):
         self.show_models_check.toggled.connect(self._changed)
         models_layout.addWidget(self.show_models_check)
 
+        self.show_model_labels_check = QCheckBox(
+            "Show the model-name legend below the storm")
+        self.show_model_labels_check.setToolTip(
+            "The small colour-coded list of model names near each storm. "
+            "Turn this off to keep the coloured tracks but drop the "
+            "name list, e.g. if you already know the colours or want a "
+            "cleaner look.")
+        self.show_model_labels_check.toggled.connect(self._changed)
+        models_layout.addWidget(self.show_model_labels_check)
+
         note = QLabel("Models to show:")
         note.setStyleSheet("color:#888;")
         models_layout.addWidget(note)
@@ -856,6 +866,7 @@ class HazardExtrasPanel(_SettingsPanel):
         st = self._hazard_style()
         st["hur_show_cone"] = self.show_cone_check.isChecked()
         st["hur_show_models"] = self.show_models_check.isChecked()
+        st["hur_show_model_labels"] = self.show_model_labels_check.isChecked()
         st["hur_model_ids"] = [m for m, cb in self._model_checks.items()
                                if cb.isChecked()]
         self.settings["hazard_style"] = st
@@ -866,6 +877,8 @@ class HazardExtrasPanel(_SettingsPanel):
         try:
             self.show_cone_check.setChecked(bool(st.get("hur_show_cone", False)))
             self.show_models_check.setChecked(bool(st.get("hur_show_models", False)))
+            self.show_model_labels_check.setChecked(
+                bool(st.get("hur_show_model_labels", True)))
             enabled = set(st.get("hur_model_ids")
                          or [m for m, _ in hazards_module.MODEL_TRACK_CHOICES])
             for model_id, cb in self._model_checks.items():
@@ -876,6 +889,7 @@ class HazardExtrasPanel(_SettingsPanel):
 
     def update_dependent(self) -> None:
         models_on = self.show_models_check.isChecked()
+        self.show_model_labels_check.setEnabled(models_on)
         for cb in self._model_checks.values():
             cb.setEnabled(models_on)
 

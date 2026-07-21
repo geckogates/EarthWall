@@ -131,6 +131,10 @@ def main() -> None:
                               ". ECMWF isn't available - NHC doesn't "
                               "publicly redistribute it. Omit this flag "
                               "for no model tracks.")
+    parser.add_argument("--hide-model-track-labels", action="store_true",
+                         help="With --model-tracks, draw the coloured "
+                              "tracks but skip the model-name legend "
+                              "below each storm.")
     parser.add_argument("--show-earthquakes", action="store_true",
                          help="Mark recent earthquakes (USGS feed).")
     parser.add_argument("--quake-min-mag", type=float, default=4.5,
@@ -236,6 +240,7 @@ def main() -> None:
                     "hur_show_cone": args.show_hurricane_cone,
                     "hur_show_models": bool(model_ids),
                     "hur_model_ids": model_ids or hazards_module.DEFAULT_MODEL_IDS,
+                    "hur_show_model_labels": not args.hide_model_track_labels,
                 }
                 for storm in hurricanes or []:
                     bin_no = storm.get("bin_number")
