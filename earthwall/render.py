@@ -405,6 +405,7 @@ def _draw_hazards(img: Image.Image, xy_fn,
     hur_show_cone = bool(st.get("hur_show_cone", False))
     hur_show_models = bool(st.get("hur_show_models", False))
     hur_model_ids = st.get("hur_model_ids") or hazards_module.DEFAULT_MODEL_IDS
+    hur_show_model_labels = bool(st.get("hur_show_model_labels", True))
 
     for s in (hurricanes or []):
         if hur_show_cone:
@@ -413,7 +414,7 @@ def _draw_hazards(img: Image.Image, xy_fn,
             except Exception:
                 pass
         try:
-            _draw_one_storm(draw, s, w, h, xy_fn,
+            _draw_one_storm(draw, overlay, s, w, h, xy_fn,
                             size_mult=hur_size_mult, shape=hur_shape,
                             color_mode=hur_color_mode, custom_color=hur_custom,
                             show_name=hur_show_name, show_track=hur_show_track,
@@ -422,7 +423,8 @@ def _draw_hazards(img: Image.Image, xy_fn,
             continue
         if hur_show_models:
             try:
-                _draw_model_tracks(draw, s, xy_fn, w, hur_model_ids, text_scale)
+                _draw_model_tracks(draw, s, xy_fn, w, hur_model_ids, text_scale,
+                                   show_legend=hur_show_model_labels)
             except Exception:
                 pass
 
@@ -566,10 +568,12 @@ def _draw_forecast_cone(draw: "ImageDraw.ImageDraw", rings: list | None,
 
 
 def _draw_model_tracks(draw: "ImageDraw.ImageDraw", storm: dict, xy_fn,
-                       canvas_w: int, model_ids: list, text_scale: float = 1.0) -> None:
+                       canvas_w: int, model_ids: list, text_scale: float = 1.0,
+                       show_legend: bool = True) -> None:
     """Draw each requested model's raw forecast track ("noodles"/
-    spaghetti) in a fixed per-model colour, plus a small legend near the
-    storm so the colours are identifiable without opening settings."""
+    spaghetti) in a fixed per-model colour, plus (unless `show_legend` is
+    False) a small legend near the storm so the colours are identifiable
+    without opening settings."""
     tracks = storm.get("_model_tracks") or {}
     if not tracks:
         return
@@ -582,7 +586,7 @@ def _draw_model_tracks(draw: "ImageDraw.ImageDraw", storm: dict, xy_fn,
         _draw_wrapped_polyline(draw, pts, xy_fn, canvas_w, fill=(*color, 205),
                                width=max(1, canvas_w // 1600))
         drawn.append((model_id, color))
-    if not drawn:
+    if not drawn or not show_legend:
         return
 
     center = xy_fn(storm["lon"], storm["lat"])
@@ -612,36 +616,71 @@ def _draw_model_tracks(draw: "ImageDraw.ImageDraw", storm: dict, xy_fn,
                   font=font, fill=(230, 230, 230, 255))
 
 
-def _draw_storm_spiral(draw: "ImageDraw.ImageDraw", cx: int, cy: int,
+def _spiral_arm_points(tcx: float, tcy: float, tr: float, eye_r: float,
+                       arm_offset_deg: float, arm_span_deg: float, steps: int) -> list:
+    pts = []
+    for i in range(steps + 1):
+        t = i / steps
+        angle = math.radians(arm_offset_deg + t * arm_span_deg)
+        radius = tr - t * (tr - eye_r * 1.2)
+        pts.append((tcx + radius * math.cos(angle), tcy + radius * math.sin(angle)))
+    return pts
+
+
+def _draw_tapered_arm(draw: "ImageDraw.ImageDraw", pts: list, fill: tuple,
+                      width_outer: float, steps: int) -> None:
+    # PIL has no built-in variable-width polyline, so the taper is faked
+    # with progressively thinner segments toward the eye.
+    for i in range(steps):
+        frac = 1.0 - i / steps
+        width = max(1, round(width_outer * (0.4 + 0.6 * frac)))
+        draw.line([pts[i], pts[i + 1]], fill=fill, width=width, joint="curve")
+
+
+def _draw_storm_spiral(img: Image.Image, cx: int, cy: int,
                        r: int, color: tuple) -> None:
-    """The classic tropical-cyclone glyph: two arms spiraling inward to
-    a central eye, tapering from thick at the outer end to thin near the
-    eye. (The previous "spiral" shape drew two 180-degree arcs sharing
+    """The classic tropical-cyclone glyph: two arms spiraling inward to a
+    central eye, tapering from thick at the outer end to thin near the
+    eye. (The original "spiral" shape drew two 180-degree arcs sharing
     one radius, which just traces a plain circle - no actual spiral -
-    hence this replacement.)"""
-    eye_r = max(2, int(r * 0.28))
-    arm_span_deg = 250
-    steps = 18
-    arm_width_outer = max(2, r // 4)
+    hence this replacement.)
+
+    Rendered supersampled then LANCZOS-downscaled (the same technique
+    the moon-phase icon uses) so the curves stay smooth rather than
+    jagged at the small sizes this glyph is usually drawn at, with a
+    dark outline behind each arm so it reads against any background
+    colour instead of blending into a similarly-toned patch of ocean or
+    cloud."""
+    ss = 4  # supersampling factor
+    d = max(2, r * 2)
+    tile = Image.new("RGBA", (d * ss, d * ss), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(tile)
+    tcx = tcy = d * ss / 2.0
+    tr = r * ss
+
+    eye_r = max(2 * ss, tr * 0.30)
+    arm_span_deg = 260
+    steps = 28
+    arm_width = max(2 * ss, tr / 4)
+    outline_width = arm_width + 2 * ss
+
     for arm_offset in (0, 180):
-        pts = []
-        for i in range(steps + 1):
-            t = i / steps
-            angle = math.radians(arm_offset + t * arm_span_deg)
-            radius = r - t * (r - eye_r * 1.15)
-            pts.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
-        # PIL has no built-in variable-width polyline, so the taper is
-        # faked with progressively thinner segments toward the eye.
-        for i in range(steps):
-            frac = 1.0 - i / steps
-            width = max(1, round(arm_width_outer * (0.4 + 0.6 * frac)))
-            draw.line([pts[i], pts[i + 1]], fill=color, width=width, joint="curve")
-    draw.ellipse([cx - eye_r, cy - eye_r, cx + eye_r, cy + eye_r],
-                 fill=color, outline=(255, 255, 255, 230), width=1)
+        pts = _spiral_arm_points(tcx, tcy, tr, eye_r, arm_offset, arm_span_deg, steps)
+        _draw_tapered_arm(tdraw, pts, (15, 15, 20, 215), outline_width, steps)
+    for arm_offset in (0, 180):
+        pts = _spiral_arm_points(tcx, tcy, tr, eye_r, arm_offset, arm_span_deg, steps)
+        _draw_tapered_arm(tdraw, pts, color, arm_width, steps)
+
+    eye_r = int(eye_r)
+    tdraw.ellipse([tcx - eye_r, tcy - eye_r, tcx + eye_r, tcy + eye_r],
+                 fill=color, outline=(255, 255, 255, 235), width=2 * ss)
+
+    tile = tile.resize((d, d), Image.LANCZOS)
+    img.paste(tile, (cx - d // 2, cy - d // 2), tile)
 
 
-def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
-                    xy_fn, size_mult: float = 1.0,
+def _draw_one_storm(draw: ImageDraw.ImageDraw, img: Image.Image, storm: dict,
+                    w: int, h: int, xy_fn, size_mult: float = 1.0,
                     shape: str = "spiral", color_mode: str = "category",
                     custom_color: tuple = (233, 30, 160, 250),
                     show_name: bool = True, show_track: bool = True,
@@ -675,7 +714,7 @@ def _draw_one_storm(draw: ImageDraw.ImageDraw, storm: dict, w: int, h: int,
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color,
                      width=max(2, r // 4))
     else:  # spiral (default)
-        _draw_storm_spiral(draw, cx, cy, r, color)
+        _draw_storm_spiral(img, cx, cy, r, color)
 
     # Name + category label beside the glyph.
     if show_name:
