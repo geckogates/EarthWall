@@ -805,10 +805,28 @@ class HazardExtrasPanel(_SettingsPanel):
     writes the whole copy back - never replaces it with just this
     panel's keys."""
 
-    def __init__(self, settings: dict, on_change: Callable[[], None]):
+    def __init__(self, settings: dict, on_change: Callable[[], None],
+                on_stop_tracking: Callable[[], None] | None = None):
         super().__init__(settings, on_change)
+        self._on_stop_tracking = on_stop_tracking
+        self._setting_tracking_display = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+
+        tracking_box = QGroupBox("Storm tracking")
+        tracking_layout = QVBoxLayout(tracking_box)
+        self.tracking_check = QCheckBox("Not currently tracking a storm")
+        self.tracking_check.setEnabled(False)
+        self.tracking_check.setToolTip(
+            "Set from the tray menu's \"Track Storm\" list - centers the "
+            "view tightly on that storm's current position, forecast "
+            "track, cone, and model noodles (temporarily forcing "
+            "hurricanes and noodles on if they were off), and forces an "
+            "immediate wallpaper update. Uncheck to stop and restore "
+            "your previous view.")
+        self.tracking_check.toggled.connect(self._on_tracking_toggled)
+        tracking_layout.addWidget(self.tracking_check)
+        layout.addWidget(tracking_box)
 
         cone_box = QGroupBox("Forecast cone")
         cone_layout = QVBoxLayout(cone_box)
@@ -892,6 +910,29 @@ class HazardExtrasPanel(_SettingsPanel):
         self.show_model_labels_check.setEnabled(models_on)
         for cb in self._model_checks.values():
             cb.setEnabled(models_on)
+
+    def set_tracking_display(self, label: str | None) -> None:
+        """Called by the window after track_storm()/stop_tracking() -
+        not part of the normal settings load/write cycle (tracking state
+        isn't persisted), hence the separate guard flag rather than
+        `_loading`."""
+        self._setting_tracking_display = True
+        try:
+            if label:
+                self.tracking_check.setText(f"Tracking: {label} (uncheck to stop)")
+                self.tracking_check.setChecked(True)
+            else:
+                self.tracking_check.setText("Not currently tracking a storm")
+                self.tracking_check.setChecked(False)
+            self.tracking_check.setEnabled(bool(label))
+        finally:
+            self._setting_tracking_display = False
+
+    def _on_tracking_toggled(self, checked: bool) -> None:
+        if self._setting_tracking_display:
+            return
+        if not checked and self._on_stop_tracking:
+            self._on_stop_tracking()
 
 
 class NightExtrasPanel(_SettingsPanel):

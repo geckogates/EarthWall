@@ -27,6 +27,8 @@ working without modification - gui_main_window.py itself stays pristine
 """
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import Qt, QThread, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGroupBox,
@@ -35,7 +37,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import clouds as clouds_module
+from . import hazards as hazards_module
 from . import maps as maps_module
+from . import projections as projections_module
 from . import settings as settings_module
 from .gui_main_window import MainWindow, WALLPAPER_BASE, PREVIEW_OUTPUT, \
     PREVIEW_DEBOUNCE_MS
@@ -62,6 +66,67 @@ def _take_group_box(page: QWidget, title: str) -> QGroupBox:
     raise LookupError(f"group box {title!r} not found")
 
 
+def _fit_view_to_points(projection_id: str, lonlat_points: list,
+                        aspect_w: float, aspect_h: float,
+                        globe_view_distance_km: float = 0.0,
+                        straight_equator: bool = False) -> tuple[float, float, float]:
+    """Compute (center_lon, center_lat, zoom) that frames every given
+    (lon, lat) point within an `aspect_w` x `aspect_h` canvas for the
+    given projection - used to center the storm-tracking view on a
+    storm's full track/cone/noodle extent instead of just its current
+    position. Reuses the exact projection math render.py's warp uses
+    (proj.forward, ObliqueAspect) so the fit is accurate for whichever
+    projection the user currently has selected, including oblique/globe
+    tilts. Falls back to (first point, zoom 1.0) if nothing projects."""
+    lons = [p[0] for p in lonlat_points]
+    lats = [p[1] for p in lonlat_points]
+    # Antimeridian-aware average: unwrap every longitude relative to the
+    # first point (the storm's own current position) before averaging,
+    # so a track crossing 180 doesn't average out to the wrong side.
+    base = lons[0]
+    unwrapped = [((lon - base + 180) % 360) - 180 + base for lon in lons]
+    center_lon = ((sum(unwrapped) / len(unwrapped) + 180) % 360) - 180
+    center_lat = max(-85.0, min(85.0, sum(lats) / len(lats)))
+
+    proj = projections_module.resolve(projection_id)
+    if proj.id == "globe" and globe_view_distance_km:
+        proj = projections_module.Globe(globe_view_distance_km)
+
+    pan_y = 0.0
+    if center_lat != 0.0:
+        if straight_equator:
+            result = proj.forward(0.0, math.radians(center_lat))
+            if result is not None:
+                pan_y = max(-proj.half_h, min(proj.half_h, result[1]))
+        else:
+            proj = projections_module.ObliqueAspect(proj, center_lat)
+
+    max_x = max_y = 0.0
+    visible = 0
+    for lon, lat in lonlat_points:
+        rel_lon = ((lon - center_lon + 180) % 360) - 180
+        result = proj.forward(math.radians(rel_lon), math.radians(lat))
+        if result is None:
+            continue  # far side of a globe view - ignore for fitting
+        x, y = result
+        y -= pan_y
+        max_x = max(max_x, abs(x))
+        max_y = max(max_y, abs(y))
+        visible += 1
+
+    if visible == 0 or (max_x == 0.0 and max_y == 0.0):
+        return center_lon, center_lat, 1.0
+
+    padding = 1.35  # headroom so the track doesn't touch the frame edges
+    scale_x = (aspect_w / 2) / (max_x * padding) if max_x > 0 else float("inf")
+    scale_y = (aspect_h / 2) / (max_y * padding) if max_y > 0 else float("inf")
+    scale_needed = min(scale_x, scale_y)
+    base_scale = min(aspect_w / (2 * proj.half_w), aspect_h / (2 * proj.half_h))
+    zoom = scale_needed / base_scale
+    zoom = max(projections_module.ZOOM_MIN, min(projections_module.ZOOM_MAX, zoom))
+    return center_lon, center_lat, zoom
+
+
 def _take_widget(widget: QWidget) -> QWidget:
     """Detach a specific widget from whatever layout currently owns it."""
     parent = widget.parentWidget()
@@ -73,6 +138,12 @@ def _take_widget(widget: QWidget) -> QWidget:
 
 class SettingsWindow(MainWindow):
     def __init__(self):
+        # Storm-tracking state (see track_storm/stop_tracking) - set
+        # before _build_ui() runs, since building the Hazards panel reads
+        # it to initialise the tracking checkbox's display.
+        self._tracked_storm_id: str | None = None
+        self._pre_track_snapshot: dict | None = None
+
         super().__init__()
         # Display power watcher (Windows): lets auto-updates skip while
         # the monitor sleeps and catch up the moment it wakes. Inert on
@@ -154,7 +225,8 @@ class SettingsWindow(MainWindow):
         self.moon_panel = MoonPanel(self.settings, self._fork_changed)
         self.night_extras_panel = NightExtrasPanel(self.settings, self._fork_changed)
         self.cloud_extras_panel = CloudExtrasPanel(self.settings, self._fork_changed)
-        self.hazard_extras_panel = HazardExtrasPanel(self.settings, self._fork_changed)
+        self.hazard_extras_panel = HazardExtrasPanel(
+            self.settings, self._fork_changed, self.stop_tracking)
         self.performance_panel = PerformancePanel(self.settings, self._fork_changed)
 
         # ---- Advanced popup dialogs -----------------------------------
@@ -391,6 +463,114 @@ class SettingsWindow(MainWindow):
                       self.sky_panel, self.moon_panel):
             panel.update_dependent()
         self._on_settings_changed()
+
+    # ------------------------------------------------------- storm tracking
+    #
+    # Set from the tray menu's "Track Storm" list (see gui.py) - centers
+    # the view tightly on one storm's current position, forecast track,
+    # cone (if already shown), and model noodles, temporarily forcing
+    # hurricanes/noodles on if they were off, and restores every touched
+    # setting when tracking stops. Only one storm at a time; picking a
+    # different storm switches directly without restoring in between
+    # (the ORIGINAL pre-tracking snapshot is kept, not overwritten, so a
+    # chain of switches still restores correctly at the end).
+
+    def currently_tracked_storm_id(self) -> str | None:
+        return self._tracked_storm_id
+
+    def track_storm(self, storm: dict) -> None:
+        storm_id = storm.get("id")
+        bin_no = storm.get("bin_number")
+        if not storm_id or not bin_no:
+            return
+
+        if self._pre_track_snapshot is None:
+            # First toggle-on: capture the true "normal" state once, so
+            # switching between storms later doesn't drift the baseline.
+            self._pre_track_snapshot = {
+                "center_mode": self.settings.get("center_mode"),
+                "center_lat_mode": self.settings.get("center_lat_mode"),
+                "center_lon": self.settings.get("center_lon"),
+                "center_lat": self.settings.get("center_lat"),
+                "view_zoom": self.settings.get("view_zoom"),
+                "show_hurricanes": self.settings.get("show_hurricanes"),
+                "hazard_style": dict(self.settings.get("hazard_style") or {}),
+            }
+
+        hstyle = dict(self.settings.get("hazard_style") or {})
+        model_ids = hstyle.get("hur_model_ids") or list(hazards_module.DEFAULT_MODEL_IDS)
+
+        # Fetch fresh geometry to frame - track/cone/models the same way
+        # gui_worker.py would for a real render, so the frame matches
+        # what's about to be drawn.
+        points = [(storm["lon"], storm["lat"])]
+        try:
+            points += hazards_module.fetch_forecast_track(bin_no)
+        except Exception:
+            pass
+        if hstyle.get("hur_show_cone"):
+            try:
+                for ring in hazards_module.fetch_forecast_cone(bin_no):
+                    points += ring
+            except Exception:
+                pass
+        try:
+            for pts in hazards_module.fetch_model_tracks(storm_id, model_ids).values():
+                points += pts
+        except Exception:
+            pass
+
+        width, height = self._current_resolution()
+        center_lon, center_lat, zoom = _fit_view_to_points(
+            self.settings.get("projection", "equirectangular"), points,
+            width, height,
+            globe_view_distance_km=self.settings.get("globe_view_distance_km", 0.0),
+            straight_equator=self.settings.get("center_straight_equator", False))
+
+        self.settings["center_mode"] = "fixed"
+        self.settings["center_lat_mode"] = "custom"
+        self.settings["center_lon"] = center_lon
+        self.settings["center_lat"] = center_lat
+        self.settings["view_zoom"] = zoom
+        self.settings["show_hurricanes"] = True
+        hstyle["hur_show_models"] = True
+        hstyle["hur_model_ids"] = model_ids
+        self.settings["hazard_style"] = hstyle
+
+        self._tracked_storm_id = storm_id
+        settings_module.save_settings(self.settings)
+        self._refresh_ui_without_signals()
+        self.hazard_extras_panel.set_tracking_display(
+            f"{storm.get('name', 'Unnamed')} ({storm.get('category', '?')})")
+        self._trigger_manual_update()
+
+    def stop_tracking(self) -> None:
+        if self._pre_track_snapshot is None:
+            return
+        self.settings.update(self._pre_track_snapshot)
+        self._pre_track_snapshot = None
+        self._tracked_storm_id = None
+        settings_module.save_settings(self.settings)
+        self._refresh_ui_without_signals()
+        self.hazard_extras_panel.set_tracking_display(None)
+        self._trigger_manual_update()
+
+    def _refresh_ui_without_signals(self) -> None:
+        """Repopulate every widget from self.settings without treating
+        the refresh itself as a user edit. Needed because
+        _load_settings_into_ui() isn't perfectly signal-isolated widget
+        by widget: `self._initializing` is upstream's OWN reentrancy
+        guard (see e.g. _on_active_monitor_changed) that every settings-
+        changed handler already checks - reusing it here suppresses the
+        whole chain instead of relying on individual blockSignals calls,
+        which is what the initial window-construction load already does
+        implicitly (it runs during __init__ while _initializing is True)."""
+        was_initializing = self._initializing
+        self._initializing = True
+        try:
+            self._load_settings_into_ui()
+        finally:
+            self._initializing = was_initializing
 
     def _open_advanced_graphics(self) -> None:
         from .gui_benchmark import AdvancedGraphicsDialog

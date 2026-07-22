@@ -9,11 +9,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QActionGroup, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from . import autostart
 from .gui_main_window import MainWindow
+from .gui_settings_window import SettingsWindow
 
 ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
 # Tray gets its own transparent variant when available - the desktop's tray
@@ -99,11 +100,7 @@ def main() -> None:
     from . import settings as settings_module
     use_classic = ("--classic" in sys.argv
                    or settings_module.load_settings().get("ui_layout") == "classic")
-    if use_classic:
-        window = MainWindow()
-    else:
-        from .gui_settings_window import SettingsWindow
-        window = SettingsWindow()
+    window = MainWindow() if use_classic else SettingsWindow()
     window.setWindowIcon(icon)
 
     tray = QSystemTrayIcon(tray_icon)
@@ -125,6 +122,57 @@ def main() -> None:
 
     pause_action.toggled.connect(_toggle_pause)
     window.pause_btn.toggled.connect(pause_action.setChecked)
+
+    menu.addSeparator()
+
+    # Fork-only: center the wallpaper tightly on one active storm's
+    # track/cone/noodles (temporarily forcing hurricanes+noodles on),
+    # restoring the previous view when stopped. Not offered under the
+    # classic (upstream) layout, which has no tracking support at all.
+    storm_menu = menu.addMenu("Track Storm")
+
+    def _refresh_storm_menu() -> None:
+        storm_menu.clear()
+        if not isinstance(window, SettingsWindow):
+            placeholder = storm_menu.addAction(
+                "Only available with the fork settings layout")
+            placeholder.setEnabled(False)
+            return
+
+        stop_action = storm_menu.addAction("Stop tracking")
+        stop_action.setEnabled(window.currently_tracked_storm_id() is not None)
+        stop_action.triggered.connect(lambda: window.stop_tracking())
+        storm_menu.addSeparator()
+
+        try:
+            from . import hazards as hazards_module
+            storms = hazards_module.get_hurricanes()
+        except Exception:
+            storms = []
+
+        if not storms:
+            placeholder = storm_menu.addAction("No active storms")
+            placeholder.setEnabled(False)
+            return
+
+        # Exclusive: only one storm can be centered on at a time. Native
+        # Qt exclusive-group semantics don't let a user un-check the
+        # currently-checked entry by clicking it again (radio-button-
+        # like), which is exactly why "Stop tracking" above exists as a
+        # separate, always-clickable action.
+        group = QActionGroup(storm_menu)
+        group.setExclusive(True)
+        tracked_id = window.currently_tracked_storm_id()
+        for storm in storms:
+            label = f"{storm.get('name', 'Unnamed')} ({storm.get('category', '?')})"
+            action = storm_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(storm.get("id") == tracked_id)
+            action.toggled.connect(
+                lambda checked, s=storm: window.track_storm(s) if checked else None)
+            group.addAction(action)
+
+    storm_menu.aboutToShow.connect(_refresh_storm_menu)
 
     menu.addSeparator()
 
