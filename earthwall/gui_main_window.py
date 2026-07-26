@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import autostart, maps as maps_module, settings as settings_module
+from .data_refresh import DataRefresher
 from .gui_city_dialog import CityDialog
 from .gui_map_dialog import ImportMapDialog
 from .gui_widgets import ClickJumpSlider, LabeledSlider
@@ -69,6 +71,14 @@ class MainWindow(QMainWindow):
 
         self.settings = settings_module.load_settings()
         self.cities = settings_module.load_cities()
+        # Fetches clouds/weather/earthquakes/hurricanes on its own
+        # background thread so render workers never wait on the network -
+        # see data_refresh.py. Started here (before the first render at
+        # 500ms below) so it has the longest possible head start on its
+        # first fetch; renders are still correct if that first fetch
+        # hasn't landed yet, they just show those overlays a cycle later.
+        self.data_refresher = DataRefresher(self.settings, self.cities)
+        self.data_refresher.start()
         self._worker: RenderWorker | None = None
         self._preview_worker: RenderWorker | None = None
         self._last_preview_pixmap: QPixmap | None = None
@@ -315,11 +325,32 @@ class MainWindow(QMainWindow):
         self.low_usage_check = QCheckBox(
             "Low usage mode (softer render, ~30-50% less CPU per update)")
         self.low_usage_check.setToolTip(
-            "Caps render resolution at 1920x1080, uses bilinear resampling, "
-            "and skips the sharpening pass. Best on laptops on battery or "
-            "when EarthWall is running alongside heavy other work.")
+            "Uses bilinear resampling for the source map and caps output "
+            "resolution at 1920 wide. Map detail at your actual zoom level "
+            "and sharpening are unaffected - for a resolution-preserving "
+            "way to trade render time for CPU usage instead, see 'Max "
+            "render threads' below.")
         self.low_usage_check.toggled.connect(self._on_settings_changed)
         perf_layout.addWidget(self.low_usage_check)
+
+        threads_row = QHBoxLayout()
+        threads_row.addWidget(QLabel("Max render threads:"))
+        self.max_render_threads_spin = QSpinBox()
+        cpu_count = os.cpu_count() or 1
+        self.max_render_threads_spin.setRange(0, cpu_count)
+        self.max_render_threads_spin.setSpecialValueText(
+            f"Auto (up to {min(cpu_count, 16)})")
+        self.max_render_threads_spin.setToolTip(
+            "Caps how many threads a render is allowed to use at once - "
+            "like a max-CPU-usage limit. Doesn't change map resolution, "
+            "sharpness, or the number of jobs a render splits into, just "
+            "how many run at the same time; a lower cap means a slower "
+            "render but less peak CPU load. 0 = auto "
+            f"(min(CPU count, 16) = {min(cpu_count, 16)} on this machine).")
+        self.max_render_threads_spin.valueChanged.connect(self._on_settings_changed)
+        threads_row.addWidget(self.max_render_threads_spin)
+        threads_row.addStretch()
+        perf_layout.addLayout(threads_row)
 
         self.pause_on_fullscreen_check = QCheckBox(
             "Pause auto-updates when a fullscreen app is active (games, videos)")
@@ -336,17 +367,31 @@ class MainWindow(QMainWindow):
         # for moving a hand-tuned setup between machines or backing up
         # before experimenting.
         io_box = QGroupBox("Settings backup")
-        io_layout = QHBoxLayout(io_box)
+        # Label on its own row, buttons on the row below (right-aligned) -
+        # NOT a single QHBoxLayout(label, stretch, buttons). That single-
+        # row form looked fine here in isolation, but SettingsWindow (the
+        # fork's default UI - see gui_settings_window.py's
+        # _compact_widths) re-houses this exact box and force-wraps any
+        # label over 60 characters with QSizePolicy.Ignored, which fights
+        # a single-row layout's width negotiation and made the whole box
+        # balloon vertically with a big blank gap. A label-then-buttons
+        # stack sidesteps that interaction entirely: the label is free to
+        # wrap to however many lines it needs on its own full-width row,
+        # and the button row underneath is unaffected either way - correct
+        # in both this window and the fork's, at any width.
+        io_layout = QVBoxLayout(io_box)
         io_layout.addWidget(QLabel(
             "Save or load your complete configuration (settings + cities)"
             " as a single JSON file:"))
-        io_layout.addStretch()
+        io_btn_row = QHBoxLayout()
+        io_btn_row.addStretch()
         self.export_btn = QPushButton("Export…")
         self.export_btn.clicked.connect(self._export_settings)
-        io_layout.addWidget(self.export_btn)
+        io_btn_row.addWidget(self.export_btn)
         self.import_btn = QPushButton("Import…")
         self.import_btn.clicked.connect(self._import_settings)
-        io_layout.addWidget(self.import_btn)
+        io_btn_row.addWidget(self.import_btn)
+        io_layout.addLayout(io_btn_row)
         layout.addWidget(io_box)
 
         layout.addStretch()
@@ -1502,6 +1547,9 @@ class MainWindow(QMainWindow):
             self.low_usage_check.blockSignals(True)
             self.low_usage_check.setChecked(bool(s.get("low_usage_mode", False)))
             self.low_usage_check.blockSignals(False)
+            self.max_render_threads_spin.blockSignals(True)
+            self.max_render_threads_spin.setValue(int(s.get("max_render_threads", 0)))
+            self.max_render_threads_spin.blockSignals(False)
             self.pause_on_fullscreen_check.blockSignals(True)
             self.pause_on_fullscreen_check.setChecked(bool(s.get("pause_on_fullscreen", False)))
             self.pause_on_fullscreen_check.blockSignals(False)
@@ -1675,6 +1723,7 @@ class MainWindow(QMainWindow):
             self.settings["start_in_tray"] = self.start_in_tray_check.isChecked()
         if hasattr(self, "low_usage_check"):
             self.settings["low_usage_mode"] = self.low_usage_check.isChecked()
+            self.settings["max_render_threads"] = int(self.max_render_threads_spin.value())
             self.settings["pause_on_fullscreen"] = self.pause_on_fullscreen_check.isChecked()
         # --- Multi-monitor / Displays tab ---
         if hasattr(self, "monitors_mode_combo"):
@@ -2254,10 +2303,16 @@ class MainWindow(QMainWindow):
         width, height = self._current_resolution()
         output_path = pick_next_wallpaper_path(WALLPAPER_BASE)
         self.status_label.setText("Rendering…")
+        # Sync the refresher's context before rendering (cheap, no
+        # network) so a just-changed toggle - a hazard style tweak, a
+        # newly-added city with weather on - starts refreshing right
+        # away instead of waiting out the rest of its poll interval.
+        self.data_refresher.update_context(self.settings, self.cities)
         self._worker = RenderWorker(
             dict(self.settings), list(self.cities), str(output_path),
             width, height, apply_wallpaper=True,
             monitor_layout=self._render_layout(),
+            data_refresher=self.data_refresher,
         )
         self._worker.finished_ok.connect(self._on_render_done)
         self._worker.finished_err.connect(self._on_render_error)
@@ -2275,11 +2330,13 @@ class MainWindow(QMainWindow):
             self._preview_debounce.start(PREVIEW_DEBOUNCE_MS)
             return
         pw, ph = self._preview_render_size()
+        self.data_refresher.update_context(self.settings, self.cities)
         self._preview_worker = RenderWorker(
             dict(self.settings), list(self.cities), str(PREVIEW_OUTPUT),
             pw, ph, apply_wallpaper=False,
             monitor_layout=self._render_layout(),
             is_preview=True,
+            data_refresher=self.data_refresher,
         )
         self._preview_worker.finished_ok.connect(self._on_preview_render_done)
         self._preview_worker.finished_err.connect(self._on_render_error)
@@ -2303,6 +2360,9 @@ class MainWindow(QMainWindow):
             self._worker.wait(5000)
         if self._preview_worker is not None and self._preview_worker.isRunning():
             self._preview_worker.wait(5000)
+        # Signals the loop to exit; doesn't block on it (see stop()'s own
+        # docstring - any in-flight fetch is left to finish on its own).
+        self.data_refresher.stop()
 
     def _preview_render_size(self) -> tuple[int, int]:
         """Preview render dimensions: fixed small width, height matching the

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import math
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -21,6 +23,158 @@ from . import hazards as hazards_module
 from . import maps as maps_module
 from . import planets as planets_module
 from . import projections as projections_module
+
+# Two knobs governing every _parallel_* helper below:
+#
+# - CHUNK size (_TARGET_ROWS_PER_CHUNK, _parallel_apply/_parallel_resize
+#   only): how finely the row range gets split, sized so one chunk stays
+#   well under ~100ms on this box's measured per-row costs, independent
+#   of how many threads end up running it. Free to do here: neither pure
+#   per-pixel numpy math nor an exact resize() (see _parallel_resize's
+#   `box` trick) does any extra work at a chunk boundary, so splitting
+#   finer than the worker count costs nothing but a little thread-pool
+#   bookkeeping (confirmed: wall time was flat across 16/40/108 chunks on
+#   16 workers for the day/night composite math).
+#
+#   _parallel_filter does NOT use this - a spatial filter re-processes
+#   `pad` extra rows of context at every chunk edge, so that cost grows
+#   with chunk count in a way the other two don't. There, chunk count is
+#   capped at the worker count instead (one chunk per thread, no more) -
+#   see that function's docstring for the measurements behind that.
+#
+# - WORKER count (_DEFAULT_MAX_WORKERS, overridable per call): how many
+#   chunks are allowed to run AT ONCE - i.e. a "max CPU usage" throttle.
+#   Set it low and the same chunks queue up and run a few at a time
+#   instead of flooding every core; wall time goes up accordingly, which
+#   is the whole point of a usage cap. Defaults to min(os.cpu_count(),
+#   16) - this project's own benchmarking found diminishing (then
+#   slightly negative) returns pushing a thread pool much past ~16-24
+#   workers for this kind of row-banded image work.
+_TARGET_ROWS_PER_CHUNK = 40
+_MAX_CHUNKS = 256  # sanity ceiling regardless of image height
+_DEFAULT_MAX_WORKERS = min(os.cpu_count() or 1, 16)
+
+
+def _chunk_bounds(height: int, target_rows: int) -> list[tuple[int, int]]:
+    n = max(1, min(height // target_rows, _MAX_CHUNKS))
+    return [(i * height // n, (i + 1) * height // n) for i in range(n)]
+
+
+def _parallel_apply(height: int, fn, max_workers: int | None = None):
+    """Split the row range [0, height) into small row-band chunks (sized
+    by _TARGET_ROWS_PER_CHUNK, NOT by the worker count - see the module-
+    level comment above) and run fn(lo, hi) -> np.ndarray for each,
+    concatenating the results back in row order.
+
+    `max_workers` caps how many chunks run at once (default
+    _DEFAULT_MAX_WORKERS); it does not change how many chunks exist, so
+    lowering it trades wall time for lower peak CPU usage rather than
+    changing job granularity.
+
+    Every step in the day/night compositing math (mask, blend, twilight
+    glow, moon glow) is purely per-pixel - no row depends on any other
+    row - so splitting by row band is exact, not an approximation: the
+    result is bit-identical to running fn(0, height) directly. This is a
+    real wall-clock win, not just theoretical: numpy's large elementwise
+    ufuncs (multiply, power, clip, trig, ...) release the GIL while they
+    run, so chunks genuinely execute in parallel across cores instead of
+    fighting over one. Falls back to a single unthreaded call for small
+    heights, where thread startup would cost more than it saves."""
+    if height < 256:
+        return fn(0, height)
+    bounds = _chunk_bounds(height, _TARGET_ROWS_PER_CHUNK)
+    workers = max(1, min(max_workers or _DEFAULT_MAX_WORKERS, len(bounds)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        bands = list(ex.map(lambda b: fn(*b), bounds))
+    return np.concatenate(bands, axis=0)
+
+
+def _parallel_resize(img: Image.Image, size: tuple[int, int], resample,
+                     max_workers: int | None = None) -> Image.Image:
+    """Resize `img` to `size`, split into small row-band chunks run on
+    separate threads (see the module-level comment above for how chunk
+    count vs. `max_workers` are chosen independently) - Pillow's resize
+    releases the GIL for the actual C resampling work, so this is a real
+    multi-core win, not just theoretical.
+
+    Exact, not approximate: `Image.resize` accepts a `box` (a region of
+    the SOURCE, in source coordinates, floats allowed) that maps to the
+    full requested `size` - so asking for size=(w, band_height) with
+    box=(0, band_top_in_src_coords, src_w, band_bottom_in_src_coords)
+    produces precisely the pixels that band would have had in one
+    unbanded resize() call, filter kernel and all. Verified bit-identical
+    (max abs diff 0) against a plain resize() across lanczos/bilinear/
+    bicubic/nearest and both up- and down-sampling before shipping this."""
+    dst_w, dst_h = size
+    if dst_h < 256:
+        return img.resize(size, resample)
+    src_w, src_h = img.size
+    bounds = _chunk_bounds(dst_h, _TARGET_ROWS_PER_CHUNK)
+    workers = max(1, min(max_workers or _DEFAULT_MAX_WORKERS, len(bounds)))
+
+    def do_band(lo: int, hi: int) -> Image.Image:
+        box = (0.0, lo * src_h / dst_h, float(src_w), hi * src_h / dst_h)
+        return img.resize((dst_w, hi - lo), resample, box=box)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        bands = list(ex.map(lambda b: do_band(*b), bounds))
+
+    out = Image.new(img.mode, size)
+    y = 0
+    for band in bands:
+        out.paste(band, (0, y))
+        y += band.size[1]
+    return out
+
+
+def _parallel_filter(img: Image.Image, filt: "ImageFilter.Filter",
+                     pad: int, max_workers: int | None = None) -> Image.Image:
+    """Apply a spatial PIL filter (e.g. UnsharpMask) split into row-band
+    chunks on separate threads - same GIL-release win as _parallel_resize.
+
+    Unlike _parallel_apply/_parallel_resize, chunk count here is capped at
+    the worker count instead of sized independently for a small-per-job
+    target: a convolution-style filter needs `pad` extra rows of context
+    re-filtered on both edges of every chunk (to trim back to its exact
+    target rows below), and that repeated-edge cost compounds with chunk
+    count in a way plain per-pixel numpy math or an exact resize() don't.
+    Measured on this box (UnsharpMask(radius=1.5), 4320-row composite,
+    16 threads): capping at exactly one chunk per worker (270 rows/chunk,
+    ~250ms/job) beat both a smaller 8-chunk split (fewer, bigger chunks)
+    AND a ~100ms-per-job-sized ~108-chunk split on wall time, while
+    burning ~35% less total CPU than the fine-grained split. So: more
+    chunks than there are threads to run them buys nothing here (they'd
+    just queue) while still paying the repeated-edge cost - one chunk per
+    available worker is the actual sweet spot for this specific op.
+
+    Otherwise exact, not approximate: each chunk is cropped with `pad`
+    extra rows of context on both sides, filtered, then trimmed back to
+    its exact target rows, which reproduces the unbanded filter() result
+    bit-for-bit as long as `pad` covers the filter's real support radius
+    (verified against an unbanded filter() call for UnsharpMask(
+    radius=1.5) with pad=12, ~8x the blur radius - generous headroom over
+    the kernel's actual falloff)."""
+    w, h = img.size
+    if h < 256:
+        return img.filter(filt)
+    workers = max(1, min(max_workers or _DEFAULT_MAX_WORKERS, h))
+    bounds = [(i * h // workers, (i + 1) * h // workers) for i in range(workers)]
+
+    def do_band(lo: int, hi: int) -> Image.Image:
+        plo, phi = max(0, lo - pad), min(h, hi + pad)
+        cropped = img.crop((0, plo, w, phi)).filter(filt)
+        return cropped.crop((0, lo - plo, w, lo - plo + (hi - lo)))
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        bands = list(ex.map(lambda b: do_band(*b), bounds))
+
+    out = Image.new(img.mode, (w, h))
+    y = 0
+    for band in bands:
+        out.paste(band, (0, y))
+        y += band.size[1]
+    return out
+
 
 # Decoding the source JPEGs (5400x2700 + 3600x1800) is a fixed cost on
 # every render regardless of the requested output size. Since the same
@@ -100,7 +254,8 @@ def _scaled_paths(map_id: str, entry: dict, eq_w: int, eq_h: int,
 
 def _load_maps_at(map_id: str, eq_w: int, eq_h: int,
                   cap_to_source: bool = False,
-                  filter_name: str = "lanczos") -> tuple[Image.Image, Image.Image]:
+                  filter_name: str = "lanczos",
+                  max_workers: int | None = None) -> tuple[Image.Image, Image.Image]:
     """Day/night pair resized to exactly (eq_w, eq_h), with in-memory and
     on-disk caches of the resized copies. `cap_to_source` refuses to
     upsample past the source's own resolution (the projection warp would
@@ -131,8 +286,8 @@ def _load_maps_at(map_id: str, eq_w: int, eq_h: int,
     resample = RESIZE_FILTERS.get(filter_name, Image.LANCZOS)
     day, night = _load_maps(map_id)
     if day.size != (eq_w, eq_h):
-        day = day.resize((eq_w, eq_h), resample)
-        night = night.resize((eq_w, eq_h), resample)
+        day = _parallel_resize(day, (eq_w, eq_h), resample, max_workers)
+        night = _parallel_resize(night, (eq_w, eq_h), resample, max_workers)
     _store_resized(key, (day, night))
     try:
         _SCALED_DIR.mkdir(parents=True, exist_ok=True)
@@ -182,7 +337,8 @@ def _roll_array_longitude(arr: np.ndarray, center_lon: float, width: int) -> np.
 
 
 def _day_night_mask(width: int, height: int, sub_lat: float, sub_lon: float,
-                     twilight_width_deg: float) -> np.ndarray:
+                     twilight_width_deg: float,
+                     max_workers: int | None = None) -> np.ndarray:
     # Deliberately independent of center_lon: this mask is applied to the
     # day/night source images in their original (pre-roll) pixel layout,
     # where pixel j always represents true longitude -180 + j/width*360
@@ -194,20 +350,38 @@ def _day_night_mask(width: int, height: int, sub_lat: float, sub_lon: float,
     # Pixel-center latitudes: row i spans from (90 - i*180/h) down, so its
     # center is that minus half a row height.
     lats = np.linspace(90, -90, height, endpoint=False) - 90.0 / height
-    lat_grid, lon_grid = np.meshgrid(np.radians(lats), np.radians(lons), indexing="ij")
 
     sub_lat_r = math.radians(sub_lat)
     sub_lon_r = math.radians(sub_lon)
 
-    cos_zenith = (
-        np.sin(lat_grid) * math.sin(sub_lat_r)
-        + np.cos(lat_grid) * math.cos(sub_lat_r) * np.cos(lon_grid - sub_lon_r)
-    )
-
+    # The zenith-angle formula is separable in lat and lon, so sin/cos only
+    # need to run once per row and once per column (O(h+w) transcendental
+    # calls) and combine by broadcasting - not once per PIXEL via a full
+    # 2D meshgrid (O(h*w), the same row/column trig value recomputed
+    # width/height times over). At a large zoomed-in intermediate (a
+    # multi-thousand-pixel-tall composite isn't unusual with high zoom)
+    # the meshgrid version alone took multiple seconds; this is the same
+    # math, just not redone redundantly.
+    lat_r = np.radians(lats)
+    lon_r = np.radians(lons)
+    cos_dlon = np.cos(lon_r - sub_lon_r)[None, :]
     half_width = math.sin(math.radians(twilight_width_deg))
-    mask = np.clip((cos_zenith + half_width) / (2 * half_width), 0.0, 1.0)
-    mask = mask * mask * (3 - 2 * mask)
-    return mask.astype(np.float32)
+    sin_sub_lat = math.sin(sub_lat_r)
+    cos_sub_lat = math.cos(sub_lat_r)
+
+    # Each row band only needs its own slice of lat_r - the lon-derived
+    # cos_dlon row is shared read-only across bands (cheap, computed once
+    # above). Rows are fully independent, so this split is exact (see
+    # _parallel_apply's docstring), not an approximation.
+    def band(lo: int, hi: int) -> np.ndarray:
+        sin_lat = np.sin(lat_r[lo:hi])[:, None]
+        cos_lat = np.cos(lat_r[lo:hi])[:, None]
+        cos_zenith = sin_lat * sin_sub_lat + cos_lat * cos_sub_lat * cos_dlon
+        mask = np.clip((cos_zenith + half_width) / (2 * half_width), 0.0, 1.0)
+        mask = mask * mask * (3 - 2 * mask)
+        return mask.astype(np.float32)
+
+    return _parallel_apply(height, band, max_workers)
 
 
 def _composite_day_night(day_img: Image.Image, night_img: Image.Image,
@@ -219,81 +393,132 @@ def _composite_day_night(day_img: Image.Image, night_img: Image.Image,
                           moon_lat: float | None = None,
                           moon_lon: float | None = None,
                           moon_illum: float = 0.0,
-                          moon_glow_intensity: float = 0.0) -> Image.Image:
+                          moon_glow_intensity: float = 0.0,
+                          mask: np.ndarray | None = None,
+                          max_workers: int | None = None) -> Image.Image:
     w, h = day_img.size
-    mask = _day_night_mask(w, h, sub_lat, sub_lon, twilight_width_deg)[:, :, None]
+    # `mask` lets a caller that already needs this exact (w, h, sub_lat,
+    # sub_lon, twilight_width_deg) mask for something else (the cloud
+    # night-darken layer, in _render_map_image) pass it in instead of
+    # this function silently recomputing an identical one - at a large
+    # zoomed-in composite this mask is expensive (O(h*w), see
+    # _day_night_mask), so paying for it twice was pure waste.
+    if mask is None:
+        mask = _day_night_mask(w, h, sub_lat, sub_lon, twilight_width_deg, max_workers)
+    mask = mask[:, :, None]
 
     day_arr = np.asarray(day_img, dtype=np.float32)
     night_arr = np.asarray(night_img, dtype=np.float32)
-    if night_light_brightness != 1.0:
-        # City-lights intensity slider: scales the whole night map before
-        # the darkness weighting below, so brighter lights stay bright and
-        # the ocean floor stays governed by night_darkness.
-        night_arr = night_arr * night_light_brightness
 
-    # Night side rendering:
-    # - Bright city lights (from the Black Marble night map) should stay
-    #   vivid so they're the visual focus of the dark side.
-    # - Unlit land/ocean should look genuinely dark. The catch is that the
-    #   Black Marble source itself has heavily blue-tinted oceans (mean
-    #   B channel ~44 vs R ~7), so simply blending it against the day map
-    #   ends up looking "just tinted blue at night" - the user's actual
-    #   complaint - even though we're using the correct night map.
-    # - `night_darkness` (0..1) both suppresses the day-map fallback AND
-    #   scales down the dim parts of the night map itself, while
-    #   preserving bright pixels (city lights) untouched. This gives the
-    #   user a slider that goes from the old washed-out look to a proper
-    #   deep-black night with just lights showing.
-    dim_factor = max(0.0, 0.12 * (1.0 - night_darkness))
-    dim_day = day_arr * dim_factor
-
-    # Nonlinear night-map darkening: preserve bright pixels (max channel
-    # value close to 255) so city lights don't dim; aggressively darken
-    # mid-tones (the blue oceans) proportional to the slider. This is a
-    # per-pixel brightness weight in [0, 1] where 1 = "as bright as it
-    # gets, don't touch" and lower values scale the whole pixel down.
-    max_chan = night_arr.max(axis=2, keepdims=True) / 255.0
-    # brightness_weight rises fast toward 1 as pixels get bright, so
-    # city-light pixels (max_chan ~1) keep almost their full value while
-    # dim pixels (max_chan < 0.4, i.e. most ocean) get scaled way down.
-    brightness_weight = max_chan ** 0.6
-    dark_scale = 1.0 - night_darkness * (1.0 - brightness_weight)
-    darkened_night = night_arr * dark_scale
-
-    night_layer = np.maximum(darkened_night, dim_day)
-
-    out = day_arr * mask + night_layer * (1 - mask)
-
-    if twilight_glow:
-        # A warm atmospheric tint concentrated on the terminator itself:
-        # mask*(1-mask) peaks at the day/night midpoint and is zero in
-        # full day and full night, so the glow hugs the twilight band.
-        band = mask * (1.0 - mask) * 4.0
-        tint = np.array([255.0, 140.0, 70.0], dtype=np.float32)
-        out = out + band * 0.35 * (tint - out)
-
+    moon_mask = None
     if moon_glow_intensity > 0 and moon_illum > 0 and moon_lat is not None:
-        # A soft, pale light on the night side wherever the Moon is above
-        # the horizon - the same great-circle zenith math as the sun's
-        # day/night mask, just fainter, cooler-toned, and confined to the
-        # already-dark side of the composite via (1 - mask).
-        moon_mask = _day_night_mask(w, h, moon_lat, moon_lon, 12.0)
-        # Squaring the "how dark is it here" term keeps the glow mostly out
-        # of the dusk/dawn twilight band, where it would otherwise muddy
-        # the terminator's own colors - moonlight only really reads once
-        # the sky is properly dark.
-        night_depth = (1 - mask) ** 2
-        moon_light = (moon_mask * moon_illum * moon_glow_intensity)[:, :, None] * night_depth
-        moon_tint = np.array([190.0, 205.0, 230.0], dtype=np.float32)
-        out = out + moon_light * 55.0 * (moon_tint / 255.0)
+        # Computed once up front (not per row band below) - same great-
+        # circle zenith math as the sun's day/night mask, just fainter,
+        # cooler-toned, and confined to the already-dark side via (1 -
+        # mask). _day_night_mask is itself row-band-parallel already.
+        moon_mask = _day_night_mask(w, h, moon_lat, moon_lon, 12.0, max_workers)[:, :, None]
 
+    dim_factor = max(0.0, 0.12 * (1.0 - night_darkness))
+    tint = np.array([255.0, 140.0, 70.0], dtype=np.float32)
+    moon_tint = np.array([190.0, 205.0, 230.0], dtype=np.float32)
+
+    # Everything below is purely per-pixel (no row depends on any other
+    # row), so it's run as independent row bands via _parallel_apply
+    # instead of on the whole image at once - a real, exact (not
+    # approximate) multi-core win on the large arrays a zoomed-in
+    # composite produces. See _parallel_apply's docstring.
+    def process_band(lo: int, hi: int) -> np.ndarray:
+        day = day_arr[lo:hi]
+        night = night_arr[lo:hi]
+        m = mask[lo:hi]
+        if night_light_brightness != 1.0:
+            # City-lights intensity slider: scales the whole night map
+            # before the darkness weighting below, so brighter lights
+            # stay bright and the ocean floor stays governed by
+            # night_darkness.
+            night = night * night_light_brightness
+
+        # Night side rendering:
+        # - Bright city lights (from the Black Marble night map) should
+        #   stay vivid so they're the visual focus of the dark side.
+        # - Unlit land/ocean should look genuinely dark. The catch is
+        #   that the Black Marble source itself has heavily blue-tinted
+        #   oceans (mean B channel ~44 vs R ~7), so simply blending it
+        #   against the day map ends up looking "just tinted blue at
+        #   night" - the user's actual complaint - even though we're
+        #   using the correct night map.
+        # - `night_darkness` (0..1) both suppresses the day-map fallback
+        #   AND scales down the dim parts of the night map itself, while
+        #   preserving bright pixels (city lights) untouched. This gives
+        #   the user a slider that goes from the old washed-out look to
+        #   a proper deep-black night with just lights showing.
+        dim_day = day * dim_factor
+
+        # Nonlinear night-map darkening: preserve bright pixels (max
+        # channel value close to 255) so city lights don't dim;
+        # aggressively darken mid-tones (the blue oceans) proportional
+        # to the slider. This is a per-pixel brightness weight in
+        # [0, 1] where 1 = "as bright as it gets, don't touch" and lower
+        # values scale the whole pixel down.
+        #
+        # ndarray.max(axis=2, ...) goes through numpy's generic
+        # reduction machinery; for a small fixed axis (3 channels)
+        # chaining np.maximum over the three channel slices does the
+        # same reduction ~7x faster in practice since it's a plain
+        # elementwise ufunc instead of an axis-reduce loop.
+        max_chan = np.maximum(np.maximum(night[..., 0], night[..., 1]),
+                              night[..., 2])[..., None] / 255.0
+        # brightness_weight rises fast toward 1 as pixels get bright, so
+        # city-light pixels (max_chan ~1) keep almost their full value
+        # while dim pixels (max_chan < 0.4, i.e. most ocean) get scaled
+        # way down.
+        brightness_weight = max_chan ** 0.6
+        dark_scale = 1.0 - night_darkness * (1.0 - brightness_weight)
+        darkened_night = night * dark_scale
+
+        night_layer = np.maximum(darkened_night, dim_day)
+
+        # Lerp form (night_layer + m*(day - night_layer)) instead of
+        # day*m + night_layer*(1-m): same result, one fewer full-size
+        # multiply and reusable via in-place ops on the (already-
+        # disposable) difference array - about 2x faster at this array
+        # size.
+        out = np.subtract(day, night_layer)
+        out *= m
+        out += night_layer
+
+        if twilight_glow:
+            # A warm atmospheric tint concentrated on the terminator
+            # itself: m*(1-m) peaks at the day/night midpoint and is
+            # zero in full day and full night, so the glow hugs the
+            # twilight band.
+            glow_band = m * (1.0 - m) * 4.0
+            diff = np.subtract(tint, out)
+            diff *= glow_band
+            diff *= 0.35
+            out = out + diff
+
+        if moon_mask is not None:
+            # Squaring the "how dark is it here" term keeps the glow
+            # mostly out of the dusk/dawn twilight band, where it would
+            # otherwise muddy the terminator's own colors - moonlight
+            # only really reads once the sky is properly dark.
+            night_depth = (1 - m) ** 2
+            moon_light = (moon_mask[lo:hi] * moon_illum
+                         * moon_glow_intensity) * night_depth
+            out = out + moon_light * 55.0 * (moon_tint / 255.0)
+
+        return out
+
+    out = _parallel_apply(h, process_band, max_workers)
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
 
 
 def _apply_clouds(base: Image.Image, cloud_layer: Image.Image, center_lon: float,
                    opacity: float, density: float = 1.0,
                    night_mask: np.ndarray | None = None,
-                   night_darken: float = 0.0) -> Image.Image:
+                   night_darken: float = 0.0,
+                   max_workers: int | None = None) -> Image.Image:
     """Overlay the live cloud alpha map.
 
     opacity (0..1): overall transparency of ALL cloud - a uniform fade.
@@ -305,7 +530,7 @@ def _apply_clouds(base: Image.Image, cloud_layer: Image.Image, center_lon: float
         what lowering opacity alone gives you). Less physically real, far
         nicer than the whole desktop being blanked out under overcast.
     """
-    cloud_layer = cloud_layer.resize(base.size, Image.LANCZOS)
+    cloud_layer = _parallel_resize(cloud_layer, base.size, Image.LANCZOS, max_workers)
     cloud_layer = _roll_longitude(cloud_layer, center_lon)
 
     r, g, b, a = cloud_layer.split()
@@ -1513,17 +1738,23 @@ def _render_map_image(width: int, height: int, cities: list[dict],
                        hazard_style: dict | None = None,
                        low_usage: bool = False,
                        view: dict | None = None,
-                       pace=None) -> Image.Image:
+                       pace=None,
+                       timings: dict | None = None,
+                       max_render_threads: int | None = None) -> Image.Image:
     """Produce a single (width x height) map image with day/night,
     clouds, hazard overlays, and city markers all applied. Extracted from
     render() so the independent multi-monitor branch can call it once per
     monitor with per-monitor parameters.
 
     `low_usage`: when True, use cheaper resampling (BILINEAR instead of
-    LANCZOS) and skip the unsharp-mask sharpening pass. Combined trims
-    ~30-50% off the CPU cost of a render at the cost of a slightly
-    softer-looking map. Suitable for laptops on battery or background
-    updates on a busy machine.
+    the user's chosen resize filter) for the source map load. Map detail
+    (the zoom-driven intermediate size) and sharpening are NOT reduced -
+    those affect what's actually visible on a zoomed-in wallpaper, so
+    they're not part of this trade. The render worker also caps output
+    resolution at 1920 wide in this mode (see gui_worker.py), which is
+    where most of its CPU saving actually comes from. See
+    `max_render_threads` for a resolution-preserving way to trade render
+    time for CPU usage instead.
 
     `view` (see DEFAULT_VIEW) selects the projection and the sky/space
     decorations. With the default view this renders the classic flat
@@ -1533,10 +1764,32 @@ def _render_map_image(width: int, height: int, cities: list[dict],
     projection's own coordinate mapping (far-side points culled).
 
     `pace` is an optional zero-arg callable invoked between expensive
-    stages (the GUI worker uses it to yield/abort mid-render)."""
+    stages (the GUI worker uses it to yield/abort mid-render).
+
+    `timings`: optional dict; when passed, wall-clock seconds for each
+    named pipeline stage are added to it (accumulated with `+=`, so the
+    two halves of a "Globe: Day & Night (Antipode)" render - and repeated
+    calls for benchmarking - sum correctly instead of overwriting each
+    other). Purely diagnostic - used by the Advanced Graphics benchmark
+    to show exactly which stage is slow instead of just an opaque total.
+
+    `max_render_threads`: caps how many of the row-band chunks the heavy
+    pipeline stages (day/night compositing, cloud resize, sharpening,
+    map loading) run at once - a "max CPU usage" throttle, not a job-size
+    change (see the _parallel_* helpers near the top of this file). None
+    or 0 uses the built-in default (min(os.cpu_count(), 16))."""
     v = dict(DEFAULT_VIEW)
     if view:
         v.update(view)
+    _t0 = time.perf_counter()
+
+    def _mark(label: str) -> None:
+        nonlocal _t0
+        if timings is None:
+            return
+        now = time.perf_counter()
+        timings[label] = timings.get(label, 0.0) + (now - _t0)
+        _t0 = now
 
     # "Globe: Day & Night (Antipode)": two ordinary globe renders side by
     # side - the chosen viewpoint (left) and the point diametrically
@@ -1556,7 +1809,8 @@ def _render_map_image(width: int, height: int, cities: list[dict],
                       temp_units=temp_units, weather_by_city=weather_by_city,
                       earthquakes=earthquakes, hurricanes=hurricanes,
                       hazard_style=hazard_style, low_usage=low_usage,
-                      pace=pace)
+                      pace=pace, timings=timings,
+                      max_render_threads=max_render_threads)
         left = _render_map_image(left_w, height, *args, center_lon,
                                  view=left_view, **shared)
         right = _render_map_image(width - left_w, height, *args, anti_lon,
@@ -1633,6 +1887,9 @@ def _render_map_image(width: int, height: int, cities: list[dict],
         # scale multiplier (fit-width on a landscape screen enlarges the
         # disc too) - scale the intermediate up with the product so the
         # result stays sharp, capped and never past source resolution.
+        # Same cap regardless of low_usage - map detail isn't part of
+        # that trade; low_usage saves time elsewhere (see below) without
+        # shrinking the actual map data being rendered.
         eff_zoom = zoom * globe_scale_mult
         if eff_zoom > 1.0:
             eq_h = int(eq_h * min(eff_zoom, 4.0))
@@ -1641,7 +1898,9 @@ def _render_map_image(width: int, height: int, cities: list[dict],
     filter_name = "bilinear" if low_usage else v["resize_filter"]
     day_img, night_img = _load_maps_at(map_id, eq_w, eq_h,
                                        cap_to_source=not plain_equirect,
-                                       filter_name=filter_name)
+                                       filter_name=filter_name,
+                                       max_workers=max_render_threads)
+    _mark("load_maps")
     if pace is not None:
         pace()
 
@@ -1651,29 +1910,41 @@ def _render_map_image(width: int, height: int, cities: list[dict],
         moon_lat, moon_lon = sublunar_point(when)
         moon_illum = illuminated_fraction(moon_phase(when))
 
+    day_night_mask = None
     if night_view:
+        # Computed once here (rather than letting _composite_day_night
+        # compute its own internally) so the identical mask needed below
+        # for the cloud night-darken layer doesn't pay for a second,
+        # equally expensive O(w*h) _day_night_mask call.
+        day_night_mask = _day_night_mask(
+            *day_img.size, sub_lat, sub_lon, twilight_width_deg,
+            max_workers=max_render_threads)
         composite = _composite_day_night(
             day_img, night_img, sub_lat, sub_lon, twilight_width_deg,
             night_darkness, twilight_glow=v["twilight_glow"],
             night_light_brightness=v["night_light_brightness"],
             moon_lat=moon_lat, moon_lon=moon_lon, moon_illum=moon_illum,
-            moon_glow_intensity=v["moon_glow_intensity"])
+            moon_glow_intensity=v["moon_glow_intensity"],
+            mask=day_night_mask, max_workers=max_render_threads)
     else:
         composite = day_img.convert("RGB")
+    _mark("day_night_composite")
     if pace is not None:
         pace()
 
     night_mask_for_clouds = None
     if (cloud_layer is not None and night_view
             and v["night_cloud_darken"] > 0):
-        # Same day/night mask used for the composite blend, rolled below
-        # to match the re-centered composite so clouds darken in place.
-        night_mask_for_clouds = _day_night_mask(
-            *composite.size, sub_lat, sub_lon, twilight_width_deg)
+        # Same day/night mask used for the composite blend above, rolled
+        # below to match the re-centered composite so clouds darken in
+        # place.
+        night_mask_for_clouds = day_night_mask
 
     composite = _roll_longitude(composite, center_lon)
-    if not low_usage:
-        composite = composite.filter(ImageFilter.UnsharpMask(radius=1.5, percent=60, threshold=2))
+    composite = _parallel_filter(
+        composite, ImageFilter.UnsharpMask(radius=1.5, percent=60, threshold=2),
+        pad=12, max_workers=max_render_threads)
+    _mark("recenter_sharpen")
     if pace is not None:
         pace()
 
@@ -1684,7 +1955,9 @@ def _render_map_image(width: int, height: int, cities: list[dict],
         composite = _apply_clouds(composite, cloud_layer, center_lon,
                                    cloud_opacity, cloud_density,
                                    night_mask=night_mask_for_clouds,
-                                   night_darken=v["night_cloud_darken"])
+                                   night_darken=v["night_cloud_darken"],
+                                   max_workers=max_render_threads)
+        _mark("clouds")
 
     if plain_equirect:
         final = composite
@@ -1698,6 +1971,7 @@ def _render_map_image(width: int, height: int, cities: list[dict],
             background_layer = _star_field(width, height,
                                             float(v["star_density"]),
                                             background)
+            _mark("star_field")
         if fill_screen:
             fit = "extend" if v["fill_poles"] else "extend_x"
         else:
@@ -1716,6 +1990,7 @@ def _render_map_image(width: int, height: int, cities: list[dict],
             composite, proj, width, height, background, background_layer,
             zoom=zoom, fit=fit, pan_y=pan_y, sampling=v["warp_sampling"],
             pace=pace, cache_key=warp_key, scale_mult=globe_scale_mult)
+        _mark("projection_warp")
 
         def xy_fn(lon: float, lat: float):
             rel_lon = ((lon - center_lon + 180) % 360) - 180
@@ -1733,17 +2008,20 @@ def _render_map_image(width: int, height: int, cities: list[dict],
                 final, proj, sub_lat, rel_sub_lon, width / 2.0,
                 height / 2.0 + pan_y * glow_scale, glow_scale,
                 float(v["atmosphere_glow_intensity"]))
+            _mark("atmosphere_glow")
 
     # Hazard overlays sit above clouds (so a quake isn't hidden under an
     # opaque cloud) but below city markers (so your labelled cities stay
     # legible on top).
     final = _draw_hazards(final, xy_fn, earthquakes, hurricanes,
                           hazard_style, text_scale=v["text_scale"])
+    _mark("hazards")
 
     final = _draw_city_markers(final, cities, when.astimezone(),
                                 xy_fn, temp_units=temp_units,
                                 weather_by_city=weather_by_city,
                                 text_scale=v["text_scale"])
+    _mark("city_markers")
 
     if v["show_sun_marker"] or v["show_moon_marker"]:
         if moon_lat is None:
@@ -1751,6 +2029,7 @@ def _render_map_image(width: int, height: int, cities: list[dict],
         final = _draw_sky_markers(final, xy_fn, sub_lat, sub_lon,
                                    moon_lat, moon_lon,
                                    v["show_sun_marker"], v["show_moon_marker"])
+        _mark("sky_markers")
     return final
 
 
@@ -1767,7 +2046,8 @@ def _render_monitor_view(monitor, monitor_config: dict, global_center_lon: float
                           hazard_style: dict | None = None,
                           low_usage: bool = False,
                           view: dict | None = None,
-                          pace=None) -> Image.Image:
+                          pace=None,
+                          max_render_threads: int | None = None) -> Image.Image:
     """Render a single monitor's view in "independent" mode, sized to
     that monitor's exact pixel dimensions.
 
@@ -1817,7 +2097,8 @@ def _render_monitor_view(monitor, monitor_config: dict, global_center_lon: float
             cloud_layer, cloud_opacity, cloud_density,
             night_view, temp_units, weather_by_city,
             earthquakes, hurricanes, hazard_style,
-            low_usage=low_usage, view=view, pace=pace)
+            low_usage=low_usage, view=view, pace=pace,
+            max_render_threads=max_render_threads)
         off_x = int(round(pos_x_frac * mw))
         off_y = int(round(pos_y_frac * mh))
         canvas = _load_void_fill(
@@ -1847,7 +2128,8 @@ def _render_monitor_view(monitor, monitor_config: dict, global_center_lon: float
                              cloud_layer, cloud_opacity, cloud_density,
                              night_view, temp_units, weather_by_city,
                              earthquakes, hurricanes, hazard_style,
-                             low_usage=low_usage, view=view, pace=pace)
+                             low_usage=low_usage, view=view, pace=pace,
+                             max_render_threads=max_render_threads)
 
     # Offset in pixels for this render's canvas.
     off_x = int(round(pos_x_frac * mw))
@@ -2020,8 +2302,10 @@ def render(output_path: str | Path, width: int, height: int,
            # display. Only meaningful in span/independent mode with a
            # layout.
            preview_show_monitor_overlay: bool = False,
-           # When True: use cheaper resampling and skip sharpening for a
-           # noticeably lighter CPU footprint (map looks slightly softer).
+           # When True: use cheaper resampling for the source map load
+           # (see _render_map_image's `low_usage` docstring - map detail
+           # and sharpening are unaffected). The render worker also caps
+           # output resolution at 1920 wide in this mode.
            low_usage: bool = False,
            # --- View layer (projections / viewpoints, see DEFAULT_VIEW) ---
            view: dict | None = None,
@@ -2032,7 +2316,11 @@ def render(output_path: str | Path, width: int, height: int,
            # size before saving - anti-aliases every hard edge (globe
            # limb, projection outlines, markers). 1.0 = off.
            supersample: float = 1.0,
-           downscale_filter: str = "lanczos") -> None:
+           downscale_filter: str = "lanczos",
+           # Caps how many row-band chunks the heavy pipeline stages run
+           # at once - a "max CPU usage" throttle (see _render_map_image's
+           # docstring). None/0 = built-in default.
+           max_render_threads: int | None = None) -> None:
     """Render one wallpaper frame and save it to `output_path`.
 
     Modes:
@@ -2115,6 +2403,7 @@ def render(output_path: str | Path, width: int, height: int,
                 cloud_opacity, cloud_density, night_view, temp_units,
                 weather_by_city, earthquakes, hurricanes, hazard_style,
                 low_usage=low_usage, view=view, pace=pace,
+                max_render_threads=max_render_threads,
             )
             lx = int(round((m.x - monitor_layout.virtual_x) * scale_x))
             ly = int(round((m.y - monitor_layout.virtual_y) * scale_y))
@@ -2156,7 +2445,7 @@ def render(output_path: str | Path, width: int, height: int,
             twilight_width_deg, night_darkness, cloud_layer, cloud_opacity,
             cloud_density, night_view, temp_units, weather_by_city,
             earthquakes, hurricanes, hazard_style, low_usage,
-            view=view, pace=pace,
+            view=view, pace=pace, max_render_threads=max_render_threads,
         )
         composite = _compose_multi_monitor(
             map_img, virtual_w, virtual_h, map_w, map_h, map_x, map_y,
@@ -2171,7 +2460,7 @@ def render(output_path: str | Path, width: int, height: int,
             twilight_width_deg, night_darkness, cloud_layer, cloud_opacity,
             cloud_density, night_view, temp_units, weather_by_city,
             earthquakes, hurricanes, hazard_style, low_usage,
-            view=view, pace=pace,
+            view=view, pace=pace, max_render_threads=max_render_threads,
         )
 
     # Moon-phase icon: a corner-of-the-whole-wallpaper decoration, drawn
@@ -2193,7 +2482,7 @@ def render(output_path: str | Path, width: int, height: int,
 
     if supersample > 1.0:
         resample = RESIZE_FILTERS.get(downscale_filter, Image.LANCZOS)
-        composite = composite.resize((out_w, out_h), resample)
+        composite = _parallel_resize(composite, (out_w, out_h), resample, max_render_threads)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

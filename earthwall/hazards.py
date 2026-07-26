@@ -40,6 +40,7 @@ import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -686,3 +687,92 @@ def fetch_model_tracks(storm_id: str, model_ids: list | None = None,
             cached = _load_geo_cache_any_age(key) or {}
 
     return {m: [tuple(p) for p in pts] for m, pts in cached.items() if m in wanted}
+
+
+# ---- Convenience: fetch everything a render needs in one call -----------
+
+def fetch_hazards(settings: dict) -> tuple[list | None, list | None]:
+    """Fetch earthquakes and hurricanes per the user's hazard settings,
+    including per-storm forecast track/cone/model-track geometry for
+    whichever overlays are switched on in `hazard_style`.
+
+    The one entry point every caller that wants hazard data should use -
+    the render worker, the background data refresher, and the Advanced
+    Graphics benchmark all call this so they fetch (and time, in the
+    benchmark's case) the exact same thing. Lives here rather than in a
+    GUI module so it stays usable from the plain-Python CLI/daemon
+    without pulling in PySide6.
+
+    Best-effort throughout: any failure degrades to `None`/an empty list
+    for that layer rather than raising, matching this module's own
+    quiet-failure contract. Safe to call from a background thread."""
+    earthquakes = None
+    if settings.get("show_earthquakes"):
+        try:
+            scan_min = settings.get("hazard_scan_minutes", 30)
+            earthquakes = get_earthquakes(
+                settings.get("earthquake_min_mag", 4.5),
+                settings.get("earthquake_period", "week"),
+                ttl=max(1, int(scan_min)) * 60,
+            )
+        except Exception:
+            earthquakes = None
+
+    hurricanes = None
+    if settings.get("show_hurricanes"):
+        try:
+            scan_min = settings.get("hazard_scan_minutes", 30)
+            ttl = max(1, int(scan_min)) * 60
+            hurricanes = get_hurricanes(ttl=ttl)
+            hstyle = settings.get("hazard_style") or {}
+            show_track = hstyle.get("hur_show_track", True)
+            show_cone = hstyle.get("hur_show_cone", False)
+            show_models = hstyle.get("hur_show_models", False)
+            model_ids = hstyle.get("hur_model_ids") or DEFAULT_MODEL_IDS
+
+            # Attach forecast track/cone/model-track geometry per storm -
+            # each fetch is independently best-effort so one storm's
+            # failure never drops the others or the markers themselves.
+            #
+            # These are plain, unlocked `requests.get()` calls (unlike
+            # get_earthquakes/get_hurricanes, which hold a lock for their
+            # whole fetch) writing to a per-storm, per-kind cache key, so
+            # up to 3 fetches per storm are safe to fire concurrently.
+            # Fetched one at a time, a stale-cache moment during hurricane
+            # season (several active storms, each needing track+cone+
+            # models) can chain 10-20s timeouts into a minute-plus stall.
+            # A thread pool cuts that worst case down to roughly the
+            # single slowest fetch instead of their sum.
+            def _fetch_one(storm: dict, kind: str) -> None:
+                try:
+                    if kind == "track":
+                        storm["_track_points"] = fetch_forecast_track(
+                            storm.get("bin_number"), ttl=ttl)
+                    elif kind == "cone":
+                        storm["_cone_rings"] = fetch_forecast_cone(
+                            storm.get("bin_number"), ttl=ttl)
+                    else:  # "models"
+                        storm["_model_tracks"] = fetch_model_tracks(
+                            storm.get("id"), model_ids, ttl=ttl)
+                except Exception:
+                    pass
+
+            tasks = []
+            for storm in hurricanes or []:
+                if not storm.get("bin_number"):
+                    continue
+                if show_track:
+                    tasks.append((storm, "track"))
+                if show_cone:
+                    tasks.append((storm, "cone"))
+                if show_models:
+                    tasks.append((storm, "models"))
+            if tasks:
+                with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
+                    futures = [pool.submit(_fetch_one, s, k) for s, k in tasks]
+                    for f in futures:
+                        f.result()
+        except Exception:
+            hurricanes = None
+
+    return earthquakes, hurricanes

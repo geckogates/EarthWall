@@ -16,6 +16,16 @@ Timed pipeline steps (left column):
 - Projection warp sampling: bilinear / nearest
 - Supersample downscale filter: lanczos / bicubic / box
 - Saved wallpaper format: png / jpeg / bmp
+
+Also runs one full render at the current settings and reports where the
+time in THAT render actually went, stage by stage (day/night compositing,
+projection warp, clouds, hazard overlays, markers, ...) - including the
+network fetch for earthquake/hurricane data (and, for storms, their
+forecast track/cone/model "noodle" geometry) if those overlays are
+enabled. That fetch is timed separately from the CPU pipeline stages
+because it's latency to NOAA/USGS, not local compute, and can dominate
+the total when it's stale and needs refreshing - the four generic step
+timings above wouldn't show that at all.
 """
 from __future__ import annotations
 
@@ -37,7 +47,8 @@ from . import maps as maps_module
 from . import projections as projections_module
 from datetime import datetime
 
-from .render import RESIZE_FILTERS, _load_maps, _render_map_image
+from .hazards import fetch_hazards
+from .render import RESIZE_FILTERS, _load_maps, _parallel_resize, _render_map_image
 from .sun import subsolar_point
 
 # (settings key, title, [(method, hint), ...]) - description text lives in
@@ -62,9 +73,28 @@ STEPS = [
 TEST_W, TEST_H = 1920, 1080
 
 
+# Internal pipeline-stage keys (set by _render_map_image's `timings=`
+# kwarg, plus one added here for the post-render supersample downscale)
+# mapped to the human-readable labels shown in the breakdown panel.
+STAGE_LABELS = {
+    "load_maps": "Load & resize source maps",
+    "day_night_composite": "Day/night compositing",
+    "recenter_sharpen": "Re-center + sharpen",
+    "clouds": "Live cloud overlay",
+    "star_field": "Star field background",
+    "projection_warp": "Projection/globe warp",
+    "atmosphere_glow": "Atmosphere glow",
+    "hazards": "Hazard overlays (quakes/storms)",
+    "city_markers": "City markers",
+    "sky_markers": "Sun/Moon markers",
+    "supersample_downscale": "Anti-aliasing downscale",
+}
+
+
 class BenchmarkWorker(QThread):
     progress = Signal(str)
     result = Signal(str, str, float)  # step key, method, seconds
+    stage = Signal(str, float)  # pipeline stage key, seconds
     finished_all = Signal()
     failed = Signal(str)
 
@@ -148,10 +178,25 @@ class BenchmarkWorker(QThread):
                 cloud_layer = clouds_module.get_cloud_layer(timeout=5.0)
             except Exception:  # noqa: BLE001 - quiet-failure like everywhere else
                 cloud_layer = None
+
+        # Fetch earthquakes/hurricanes (with per-storm track/cone/model
+        # geometry) through the exact same code path the real render
+        # worker uses, so the breakdown below can show whether *this* -
+        # not any CPU pipeline stage - is what's actually slow. Timed on
+        # its own: it's network-bound and its cost doesn't scale with
+        # render resolution the way the CPU stages below do, so lumping
+        # it into "full render" would be misleading either direction.
+        self.progress.emit("Fetching hazard overlay data (earthquakes/storms)…")
+        t0 = time.perf_counter()
+        earthquakes, hurricanes = fetch_hazards(s)
+        hazard_fetch_secs = time.perf_counter() - t0
+
         ss = max(1.0, float(s.get("supersampling", 1.0)))
         rw, rh = round(TEST_W * ss), round(TEST_H * ss)
+        timings: dict[str, float] = {}
 
         def run_once():
+            timings.clear()
             when = datetime.now().astimezone()
             sub_lat, sub_lon = subsolar_point(when)
             view = {
@@ -171,13 +216,22 @@ class BenchmarkWorker(QThread):
                 s.get("night_darkness", 0.85), cloud_layer,
                 s.get("cloud_opacity", 0.35), s.get("cloud_density", 1.0),
                 s.get("night_view", True), s.get("temp_units", "C"), None,
-                view=view)
+                earthquakes=earthquakes, hurricanes=hurricanes,
+                hazard_style=s.get("hazard_style"),
+                view=view, timings=timings)
             if ss > 1.0:
                 f = RESIZE_FILTERS.get(s.get("downscale_filter", "lanczos"),
                                        Image.LANCZOS)
-                img.resize((TEST_W, TEST_H), f)
+                t1 = time.perf_counter()
+                _parallel_resize(img, (TEST_W, TEST_H), f)
+                timings["supersample_downscale"] = time.perf_counter() - t1
         secs = self._time(run_once, repeats=1)
         self.result.emit("full_render", "current", secs)
+
+        if hazard_fetch_secs > 0.001:
+            self.stage.emit("hazard_network_fetch", hazard_fetch_secs)
+        for label, stage_secs in timings.items():
+            self.stage.emit(label, stage_secs)
 
 
 class AdvancedGraphicsDialog(QDialog):
@@ -194,6 +248,7 @@ class AdvancedGraphicsDialog(QDialog):
         self._sync = sync_callback
         self._worker: BenchmarkWorker | None = None
         self._timings: dict[tuple[str, str], float] = {}
+        self._stage_timings: dict[str, float] = {}
         self._step_combos: dict[str, QComboBox] = {}
 
         outer = QVBoxLayout(self)
@@ -204,7 +259,9 @@ class AdvancedGraphicsDialog(QDialog):
             f"Every control on the right is the same setting as in the "
             f"main window - changing it here changes it there too, and "
             f"lets you re-run the benchmark under different conditions "
-            f"(map, projection, zoom, clouds…).")
+            f"(map, projection, zoom, clouds…). \"Where the time actually "
+            f"goes\" below breaks the full render down stage by stage, "
+            f"including the network fetch for hazard overlays.")
         intro.setWordWrap(True)
         outer.addWidget(intro)
 
@@ -238,6 +295,22 @@ class AdvancedGraphicsDialog(QDialog):
         self.full_render_label = QLabel("Not measured yet")
         full_form.addRow("Time:", self.full_render_label)
         layout.addWidget(full_box)
+
+        breakdown_box = QGroupBox("Where the time actually goes")
+        breakdown_box.setToolTip(
+            "Per-stage timing of the full render above, including the "
+            "network fetch for earthquake/hurricane overlay data if "
+            "those are enabled - which is often the real bottleneck "
+            "(NOAA/USGS latency, not CPU) and wouldn't show up in a "
+            "pixel-pipeline-only breakdown.")
+        breakdown_layout = QVBoxLayout(breakdown_box)
+        breakdown_layout.setContentsMargins(6, 4, 6, 4)
+        self.breakdown_label = QLabel("Not measured yet.")
+        self.breakdown_label.setWordWrap(True)
+        self.breakdown_label.setStyleSheet("font-family: monospace;")
+        self.breakdown_label.setTextFormat(Qt.PlainText)
+        breakdown_layout.addWidget(self.breakdown_label)
+        layout.addWidget(breakdown_box)
 
         for key, title, desc, methods in STEPS:
             box = QGroupBox(title)
@@ -394,9 +467,12 @@ class AdvancedGraphicsDialog(QDialog):
             return
         self.run_btn.setEnabled(False)
         self._timings.clear()
+        self._stage_timings: dict[str, float] = {}
+        self.breakdown_label.setText("Running…")
         self._worker = BenchmarkWorker(self._settings, self._cities)
         self._worker.progress.connect(self.status.setText)
         self._worker.result.connect(self._on_result)
+        self._worker.stage.connect(self._on_stage)
         self._worker.finished_all.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._worker.deleteLater)
@@ -415,6 +491,9 @@ class AdvancedGraphicsDialog(QDialog):
             combo.setItemText(idx, f"{method}  ({methods[method]})  -  "
                                    f"{secs * 1000:.0f} ms")
 
+    def _on_stage(self, label: str, secs: float) -> None:
+        self._stage_timings[label] = secs
+
     def _on_finished(self) -> None:
         self.run_btn.setEnabled(True)
         for key, combo in self._step_combos.items():
@@ -425,8 +504,32 @@ class AdvancedGraphicsDialog(QDialog):
             idx = combo.findData(fastest)
             if idx >= 0 and "fastest on this PC" not in combo.itemText(idx):
                 combo.setItemText(idx, combo.itemText(idx) + "  ← fastest on this PC")
+        self._render_breakdown()
         self.status.setText(
             "Done. Every method choice above is already applied.")
+
+    def _render_breakdown(self) -> None:
+        """Render self._stage_timings (populated by BenchmarkWorker.stage
+        as the full render ran) as a sorted, human-readable list - the
+        heaviest stage first - so it's obvious at a glance what to fix."""
+        if not self._stage_timings:
+            self.breakdown_label.setText(
+                "No stage timing available (nothing was measurable, or "
+                "this view skips every optional stage).")
+            return
+        total = sum(self._stage_timings.values())
+        ranked = sorted(self._stage_timings.items(), key=lambda kv: -kv[1])
+        name_w = max(len(STAGE_LABELS.get(k, k)) for k, _ in ranked)
+        lines = []
+        for key, secs in ranked:
+            label = STAGE_LABELS.get(key, key)
+            pct = (secs / total * 100.0) if total > 0 else 0.0
+            flag = "  ← network fetch, not CPU" if key == "hazard_network_fetch" else ""
+            lines.append(f"{label:<{name_w}}  {secs * 1000:7.0f} ms  "
+                         f"({pct:4.1f}%){flag}")
+        lines.append("")
+        lines.append(f"{'total (stages measured)':<{name_w}}  {total * 1000:7.0f} ms")
+        self.breakdown_label.setText("\n".join(lines))
 
     def _on_failed(self, message: str) -> None:
         self.run_btn.setEnabled(True)

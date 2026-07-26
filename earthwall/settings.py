@@ -36,6 +36,13 @@ DEFAULTS = {
     # or on machines where a background app running a full-res LANCZOS
     # every N minutes is noticeable.
     "low_usage_mode": False,
+    # Caps how many row-band chunks the heavy render stages (day/night
+    # compositing, cloud resize, sharpening, map loading) run at once -
+    # a "max CPU usage" throttle that trades render time for lower peak
+    # CPU usage without touching map resolution or quality at all (see
+    # render.py's _parallel_* helpers and low_usage_mode above, which is
+    # the quality/speed trade instead). 0 = auto (min(cpu count, 16)).
+    "max_render_threads": 0,
     # Pause auto-updates while a fullscreen window (typically a game or a
     # video player) is active on any output. Detects fullscreen via the
     # standard X11 _NET_WM_STATE property.

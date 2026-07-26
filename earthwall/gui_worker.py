@@ -13,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 
 from . import clouds as clouds_module
 from . import weather as weather_module
+from .hazards import fetch_hazards
 from .render import render
 from .wallpaper import set_wallpaper
 
@@ -59,7 +60,7 @@ class RenderWorker(QThread):
     def __init__(self, settings: dict, cities: list[dict], output_path: str,
                  width: int, height: int, apply_wallpaper: bool = True,
                  monitor_layout=None, is_preview: bool = False,
-                 paced: bool = False):
+                 paced: bool = False, data_refresher=None):
         super().__init__()
         self.settings = settings
         self.cities = cities
@@ -67,6 +68,15 @@ class RenderWorker(QThread):
         self.width = width
         self.height = height
         self.apply_wallpaper = apply_wallpaper
+        # Optional DataRefresher (see data_refresh.py): when given, clouds/
+        # weather/hazards are read from its snapshot() - a network-free,
+        # already-fetched cache - instead of being fetched here. Keeps this
+        # thread's own run() fast and offline no matter how stale the
+        # underlying caches are; the refresher's own background thread is
+        # what pays for the network wait, on its own schedule. When None
+        # (e.g. a caller that hasn't been wired up to one yet), falls back
+        # to fetching directly so behaviour stays correct either way.
+        self.data_refresher = data_refresher
         # True for unattended auto-update renders: spreads the render's
         # CPU work over settings["paced_render_seconds"] (see _make_pacer)
         # so background updates never register as a load spike. Manual
@@ -143,84 +153,45 @@ class RenderWorker(QThread):
 
     def run(self) -> None:
         try:
-            cloud_layer = None
-            if self.settings.get("live_clouds"):
-                cloud_layer = clouds_module.get_cloud_layer(
-                    max_age=max(5, int(self.settings.get(
-                        "cloud_refresh_minutes", 180))) * 60,
-                    check_newer=bool(self.settings.get(
-                        "cloud_check_on_render", False)))
+            if self.data_refresher is not None:
+                # Network-free: read whatever the background refresher has
+                # already fetched, however stale, instead of fetching here.
+                snap = self.data_refresher.snapshot()
+                cloud_layer = snap["cloud_layer"]
+                weather_by_city = snap["weather_by_city"]
+                earthquakes = snap["earthquakes"]
+                hurricanes = snap["hurricanes"]
+                storm_positions = snap["storm_positions"]
+            else:
+                # No refresher wired up (e.g. a caller that constructs a
+                # RenderWorker directly) - fall back to fetching inline so
+                # behaviour stays correct, just without the offline
+                # guarantee.
+                cloud_layer = None
+                if self.settings.get("live_clouds"):
+                    cloud_layer = clouds_module.get_cloud_layer(
+                        max_age=max(5, int(self.settings.get(
+                            "cloud_refresh_minutes", 180))) * 60,
+                        check_newer=bool(self.settings.get(
+                            "cloud_check_on_render", False)))
 
-            weather_by_city = self._gather_weather()
+                weather_by_city = self._gather_weather()
 
-            # Hazard overlays (optional, best-effort - never block or fail
-            # the render if the network is down).
-            earthquakes = None
-            if self.settings.get("show_earthquakes"):
-                try:
-                    from . import hazards as hazards_module
-                    scan_min = self.settings.get("hazard_scan_minutes", 30)
-                    earthquakes = hazards_module.get_earthquakes(
-                        self.settings.get("earthquake_min_mag", 4.5),
-                        self.settings.get("earthquake_period", "week"),
-                        ttl=max(1, int(scan_min)) * 60,
-                    )
-                except Exception:
-                    earthquakes = None
-            hurricanes = None
-            if self.settings.get("show_hurricanes"):
-                try:
-                    from . import hazards as hazards_module
-                    scan_min = self.settings.get("hazard_scan_minutes", 30)
-                    ttl = max(1, int(scan_min)) * 60
-                    hurricanes = hazards_module.get_hurricanes(ttl=ttl)
-                    hstyle = self.settings.get("hazard_style") or {}
-                    show_track = hstyle.get("hur_show_track", True)
-                    show_cone = hstyle.get("hur_show_cone", False)
-                    show_models = hstyle.get("hur_show_models", False)
-                    model_ids = (hstyle.get("hur_model_ids")
-                                or hazards_module.DEFAULT_MODEL_IDS)
-                    # Attach forecast track/cone/model-track geometry per
-                    # storm - each fetch is independently best-effort so
-                    # one storm's failure never drops the others or the
-                    # markers themselves.
-                    for storm in hurricanes or []:
-                        bin_no = storm.get("bin_number")
-                        if not bin_no:
-                            continue
-                        if show_track:
-                            try:
-                                storm["_track_points"] = \
-                                    hazards_module.fetch_forecast_track(bin_no, ttl=ttl)
-                            except Exception:
-                                pass
-                        if show_cone:
-                            try:
-                                storm["_cone_rings"] = \
-                                    hazards_module.fetch_forecast_cone(bin_no, ttl=ttl)
-                            except Exception:
-                                pass
-                        if show_models:
-                            try:
-                                storm["_model_tracks"] = hazards_module.fetch_model_tracks(
-                                    storm.get("id"), model_ids, ttl=ttl)
-                            except Exception:
-                                pass
-                except Exception:
-                    hurricanes = None
+                earthquakes, hurricanes = fetch_hazards(self.settings)
 
-            # "Follow strongest storm" center mode needs storm positions
-            # even when hurricane markers themselves are switched off.
-            storm_positions = None
-            if (self.settings.get("center_mode") == "storm"
-                    and hurricanes is None):
-                try:
-                    from . import hazards as hazards_module
-                    storm_positions = hazards_module.get_hurricanes(
-                        ttl=max(1, int(self.settings.get(
-                            "hazard_scan_minutes", 30))) * 60)
-                except Exception:
-                    storm_positions = None
+                # "Follow strongest storm" center mode needs storm
+                # positions even when hurricane markers themselves are
+                # switched off.
+                storm_positions = None
+                if (self.settings.get("center_mode") == "storm"
+                        and hurricanes is None):
+                    try:
+                        from . import hazards as hazards_module
+                        storm_positions = hazards_module.get_hurricanes(
+                            ttl=max(1, int(self.settings.get(
+                                "hazard_scan_minutes", 30))) * 60)
+                    except Exception:
+                        storm_positions = None
 
             # In low-usage mode, cap the render resolution to 1920x1080
             # (per axis) - the DE scales it up to the actual monitor size
@@ -296,6 +267,7 @@ class RenderWorker(QThread):
                 pace=self._make_pacer(),
                 supersample=supersample,
                 downscale_filter=self.settings.get("downscale_filter", "lanczos"),
+                max_render_threads=int(self.settings.get("max_render_threads", 0)) or None,
             )
 
             if self.apply_wallpaper:
