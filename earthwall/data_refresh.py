@@ -26,6 +26,7 @@ from __future__ import annotations
 import threading
 
 from . import clouds as clouds_module
+from . import realview
 from . import weather as weather_module
 from .hazards import fetch_hazards
 
@@ -38,6 +39,7 @@ from .hazards import fetch_hazards
 POLL_SECONDS = 20
 
 _EMPTY_SNAPSHOT = {
+    "complete": False,      # True once every feed has had its first try
     "cloud_layer": None,
     "weather_by_city": {},
     "earthquakes": None,
@@ -72,6 +74,7 @@ class DataRefresher:
         shutdown)."""
         self._stop_event.set()
         self._wake_event.set()
+        realview.stop()
 
     def update_context(self, settings: dict, cities: list[dict]) -> None:
         """Called from the main thread whenever settings/cities change -
@@ -105,14 +108,30 @@ class DataRefresher:
             settings = dict(self._settings)
             cities = list(self._cities)
 
+        realview.tick(settings)
+
         cloud_layer = None
-        if settings.get("live_clouds"):
+        if settings.get("live_clouds") and not realview.drawn_with(settings):
+            source = settings.get("cloud_source", "noaa")
+            # A new layer can take a while (see get_cloud_layer). At startup,
+            # show the one from last time until it's there.
+            with self._lock:
+                empty = self._snapshot["cloud_layer"] is None
+            if empty:
+                try:
+                    cached = clouds_module.get_cloud_layer(
+                        source=source, cached_only=True)
+                except Exception:
+                    cached = None
+                with self._lock:
+                    self._snapshot = {**self._snapshot, "cloud_layer": cached}
             try:
                 cloud_layer = clouds_module.get_cloud_layer(
                     max_age=max(5, int(settings.get(
                         "cloud_refresh_minutes", 180))) * 60,
                     check_newer=bool(settings.get(
-                        "cloud_check_on_render", False)))
+                        "cloud_check_on_render", False)),
+                    source=source)
             except Exception:
                 cloud_layer = None
 
@@ -147,6 +166,7 @@ class DataRefresher:
 
         with self._lock:
             self._snapshot = {
+                "complete": True,
                 "cloud_layer": cloud_layer,
                 "weather_by_city": weather_by_city,
                 "earthquakes": earthquakes,

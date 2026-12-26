@@ -738,19 +738,36 @@ class CloudExtrasPanel(_SettingsPanel):
         box = QGroupBox("Downloading")
         form = QFormLayout(box)
 
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("Built from NOAA satellite data (hourly)",
+                                  userData="noaa")
+        self.source_combo.addItem("Ready-made map (every ~3 hours)",
+                                  userData="ready")
+        self.source_combo.setToolTip(
+            "NOAA: EarthWall builds the clouds itself from the hourly "
+            "worldwide satellite pictures, compared with the last days so "
+            "that snow and cold ground don't show as cloud. About 1 GB of "
+            "downloads on the first day, then ~16 MB per update.\n\n"
+            "Ready-made: a finished ~7 MB picture from the free "
+            "live-cloud-maps service. Also used by itself when NOAA can't "
+            "be reached.")
+        self.source_combo.currentIndexChanged.connect(self._changed)
+        form.addRow("Clouds from:", self.source_combo)
+
         self.refresh_combo = QComboBox()
         for label, minutes in [("Every 30 minutes", 30),
                                 ("Every hour", 60),
                                 ("Every 2 hours", 120),
-                                ("Every 3 hours (source cadence)", 180),
+                                ("Every 3 hours", 180),
                                 ("Every 6 hours", 360)]:
             self.refresh_combo.addItem(label, userData=minutes)
         self.refresh_combo.setToolTip(
             "How old the downloaded cloud image may get before a refresh "
             "is attempted. Expiry asks the server first whether the image "
             "actually changed (a ~1 KB check), so shorter intervals don't "
-            "re-download the full ~7 MB unless there's new data. The "
-            "source itself publishes roughly every 3 hours.")
+            "re-download anything unless there's new data. NOAA publishes "
+            "every hour, about 40 minutes after it; the ready-made map "
+            "comes out roughly every 3 hours.")
         self.refresh_combo.currentIndexChanged.connect(self._changed)
         form.addRow("Refresh when older than:", self.refresh_combo)
 
@@ -768,6 +785,7 @@ class CloudExtrasPanel(_SettingsPanel):
 
     def _write_settings(self) -> None:
         s = self.settings
+        s["cloud_source"] = self.source_combo.currentData()
         s["cloud_refresh_minutes"] = self.refresh_combo.currentData()
         s["cloud_check_on_render"] = self.check_on_render_check.isChecked()
 
@@ -775,6 +793,8 @@ class CloudExtrasPanel(_SettingsPanel):
         s = self.settings
         self._loading = True
         try:
+            self.source_combo.setCurrentIndex(max(0, self.source_combo.findData(
+                s.get("cloud_source", "noaa"))))
             minutes = int(s.get("cloud_refresh_minutes", 180))
             idx = self.refresh_combo.findData(minutes)
             if idx < 0:

@@ -620,12 +620,127 @@ def extend_plane(proj: _Projection, Xg: np.ndarray, Yg: np.ndarray,
     return Xf, Yf
 
 
+def plane_scale(proj: _Projection, width: int, height: int, zoom: float = 1.0,
+                scale_mult: float = 1.0) -> float:
+    """Canvas pixels per plane unit (a radian at the map's center)."""
+    zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(zoom)))
+    # `scale_mult` deliberately bypasses the user-zoom clamp: the globe's
+    # scale modes (fit width/height, true angular size from the viewing
+    # distance) legitimately need factors far outside 0.5-8x - a
+    # realistic Earth seen from Neptune is a fraction of a pixel.
+    return (min(width / (2 * proj.half_w), height / (2 * proj.half_h))
+            * zoom * max(1e-9, float(scale_mult)))
+
+
+def _canvas_lonlat(proj: _Projection, px: np.ndarray, py: np.ndarray,
+                   scale: float, fit: str, pan_y: float):
+    """(lon, lat, valid) in radians, relative to the map's center, at canvas
+    positions px (columns) x py (rows), measured from the canvas center."""
+    Xg, Yg = np.meshgrid(px / scale, pan_y - py / scale)
+
+    full = fit == "extend"
+    east_west = fit == "extend_x"
+    extend = (full or east_west) and proj.extend_mode != "none"
+    if extend:
+        if proj.extend_mode in ("fold", "fold_x_only"):
+            Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=full)
+        elif east_west and proj.id == "azimuthal_equidistant":
+            # East-west-only replaces the natural ring continuation
+            # with the same horizontal wrap the others use.
+            Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=False)
+
+    lon, lat, valid = proj.inverse(Xg, Yg)
+    if extend:
+        if full:
+            # The continuation covers the whole canvas by
+            # construction: "natural" inverses are defined everywhere,
+            # and folded coordinates always land in-region (up to
+            # float noise at the seams).
+            valid = np.ones(valid.shape, dtype=bool)
+        else:
+            # Horizontal coverage is guaranteed by the wrap; the
+            # projection's own vertical bounds decide the rest, so
+            # nothing continues past the poles.
+            valid = np.abs(Yg) <= proj.half_h + _EPS
+    return (np.nan_to_num(lon, nan=0.0).astype(np.float32),
+            np.nan_to_num(lat, nan=0.0).astype(np.float32), valid)
+
+
+def visible_box(proj: _Projection, width: int, height: int, fit: str = "fit",
+                pan_y: float = 0.0, zoom: float = 1.0, scale_mult: float = 1.0,
+                shown=(0.0, 0.0, 1.0, 1.0)):
+    """(west, south, east, north) in degrees, longitudes relative to the
+    map's center, of what the canvas shows, or None for nothing. `shown` is
+    the part of the canvas that counts, as fractions."""
+    scale = plane_scale(proj, width, height, zoom, scale_mult)
+    lon, lat, valid = _canvas_lonlat(
+        proj, (np.linspace(shown[0], shown[2], 65) - 0.5) * width,
+        (np.linspace(shown[1], shown[3], 65) - 0.5) * height, scale, fit, pan_y)
+    if not valid.any():
+        return None
+    lon, lat = np.degrees(lon[valid]), np.degrees(lat[valid])
+    return float(lon.min()), float(lat.min()), float(lon.max()), float(lat.max())
+
+
+def _lay_on(out: np.ndarray, part, lon: np.ndarray, lat: np.ndarray) -> None:
+    """Blend a finer picture of a part of the world into the sampled rows
+    `out`. `part` = (RGB array, west relative to the map's center, north,
+    pixels per degree east-west, the same north-south, rim in degrees)."""
+    src, west, north, per_x, per_y, rim = part
+    h, w = src.shape[:2]
+    x = ((np.degrees(lon) - west) % 360.0) * per_x - 0.5
+    y = (north - np.degrees(lat)) * per_y - 0.5
+    edge = np.minimum(np.minimum(x, w - 1 - x) / per_x,
+                      np.minimum(y, h - 1 - y) / per_y) / rim
+    inside = edge > 0
+    if not inside.any():
+        return
+    everywhere = inside.all()
+    if not everywhere:
+        x, y, edge = x[inside], y[inside], edge[inside]
+    x0, y0 = x.astype(np.int32), y.astype(np.int32)
+    wx, wy = (x - x0)[..., None], (y - y0)[..., None]
+    x1, y1 = np.minimum(x0 + 1, w - 1), np.minimum(y0 + 1, h - 1)
+    fine = ((src[y0, x0] * (1 - wx) + src[y0, x1] * wx) * (1 - wy)
+            + (src[y1, x0] * (1 - wx) + src[y1, x1] * wx) * wy)
+    mix = np.minimum(edge, 1.0)[..., None]
+    if everywhere:
+        out[:] = fine * mix + out * (1 - mix) + 0.5
+    else:
+        out[inside] = fine * mix + out[inside] * (1 - mix) + 0.5
+
+
+def lay_on_flat(world: Image.Image, part) -> None:
+    """The same for a plain equirectangular image of the world, in place."""
+    src, west, north, per_x, per_y, rim = part
+    h, w = src.shape[:2]
+    kx, ky = world.width / 360.0, world.height / 180.0
+    x0, y0 = (west + 180) * kx, (90 - north) * ky
+    x1, y1 = x0 + w / per_x * kx, y0 + h / per_y * ky
+    left, top = math.ceil(x0), max(0, math.ceil(y0))
+    size = math.floor(x1) - left, min(world.height, math.floor(y1)) - top
+    if min(size) < 2:
+        return
+    fine = Image.fromarray(src).resize(size, Image.BICUBIC, box=(
+        (left - x0) / kx * per_x, (top - y0) / ky * per_y,
+        min(w, (left - x0 + size[0]) / kx * per_x),
+        min(h, (top - y0 + size[1]) / ky * per_y)))
+    across = np.arange(size[0]) + 0.5 + left - x0
+    down = np.arange(size[1]) + 0.5 + top - y0
+    edge = np.minimum(
+        np.minimum(across, x1 - x0 - across)[None] / kx,
+        np.minimum(down, y1 - y0 - down)[:, None] / ky) / rim
+    mask = Image.fromarray((np.clip(edge, 0, 1) * 255 + 0.5).astype(np.uint8))
+    for turn in (0, -world.width):  # it may go on at the other side
+        world.paste(fine, (left + turn, top), mask)
+
+
 def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
               background: tuple[int, int, int] = (0, 0, 0),
               background_layer: np.ndarray | None = None,
               zoom: float = 1.0, fit: str = "fit", pan_y: float = 0.0,
               sampling: str = "bilinear", pace=None, cache_key: tuple | None = None,
-              scale_mult: float = 1.0):
+              scale_mult: float = 1.0, part=None):
     """Project a (already re-centered) equirectangular composite onto a
     width x height canvas, letterboxed on `background` (or, if
     `background_layer` is given, on that full-canvas HxWx3 image - used
@@ -641,55 +756,24 @@ def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
     canvas center. That's the "don't curve the equator" way of centering
     a latitude: the projection keeps its normal (equatorial) aspect and
     the camera just moves up/down it, instead of tilting the sphere.
+    `part` is a finer picture of some of the world to lay on top (_lay_on).
     Returns the image and a to_xy(rel_lon_deg, lat_deg) -> (x, y)|None
     function for placing markers in canvas coordinates."""
-    zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(zoom)))
-    # `scale_mult` deliberately bypasses the user-zoom clamp: the globe's
-    # scale modes (fit width/height, true angular size from the viewing
-    # distance) legitimately need factors far outside 0.5-8x - a
-    # realistic Earth seen from Neptune is a fraction of a pixel.
-    scale = (min(width / (2 * proj.half_w), height / (2 * proj.half_h))
-             * zoom * max(1e-9, float(scale_mult)))
+    scale = plane_scale(proj, width, height, zoom, scale_mult)
     cx, cy = width / 2.0, height / 2.0
 
+    def where(rows: slice):
+        return _canvas_lonlat(
+            proj, np.arange(width, dtype=np.float64) + 0.5 - cx,
+            np.arange(rows.start, rows.stop, dtype=np.float64) + 0.5 - cy,
+            scale, fit, pan_y)
+
     cached = _WARP_CACHE.get(cache_key) if cache_key is not None else None
-    if cached is not None:
-        lon, lat, valid = cached
-    else:
-        X = (np.arange(width, dtype=np.float64) + 0.5 - cx) / scale
-        Y = pan_y + (cy - (np.arange(height, dtype=np.float64) + 0.5)) / scale
-        Xg, Yg = np.meshgrid(X, Y)
-
-        full = fit == "extend"
-        east_west = fit == "extend_x"
-        extend = (full or east_west) and proj.extend_mode != "none"
-        if extend:
-            if proj.extend_mode in ("fold", "fold_x_only"):
-                Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=full)
-            elif east_west and proj.id == "azimuthal_equidistant":
-                # East-west-only replaces the natural ring continuation
-                # with the same horizontal wrap the others use.
-                Xg, Yg = extend_plane(proj, Xg, Yg, wrap_poles=False)
-
-        lon, lat, valid = proj.inverse(Xg, Yg)
-        if extend:
-            if full:
-                # The continuation covers the whole canvas by
-                # construction: "natural" inverses are defined everywhere,
-                # and folded coordinates always land in-region (up to
-                # float noise at the seams).
-                valid = np.ones(valid.shape, dtype=bool)
-            else:
-                # Horizontal coverage is guaranteed by the wrap; the
-                # projection's own vertical bounds decide the rest, so
-                # nothing continues past the poles.
-                valid = np.abs(Yg) <= proj.half_h + _EPS
-        lon = np.nan_to_num(lon, nan=0.0).astype(np.float32)
-        lat = np.nan_to_num(lat, nan=0.0).astype(np.float32)
-        if cache_key is not None:
-            while len(_WARP_CACHE) >= _WARP_CACHE_MAX:
-                _WARP_CACHE.pop(next(iter(_WARP_CACHE)))
-            _WARP_CACHE[cache_key] = (lon, lat, valid)
+    if cached is None and cache_key is not None:
+        cached = where(slice(0, height))
+        while len(_WARP_CACHE) >= _WARP_CACHE_MAX:
+            _WARP_CACHE.pop(next(iter(_WARP_CACHE)))
+        _WARP_CACHE[cache_key] = cached
 
     src = np.asarray(equirect.convert("RGB"))
     out = np.empty((height, width, 3), dtype=np.uint8)
@@ -701,12 +785,17 @@ def reproject(equirect: Image.Image, proj: _Projection, width: int, height: int,
     sample = _sample_nearest if sampling == "nearest" else _sample_bilinear
     # Sample in horizontal bands: with a pacer this spreads the heaviest
     # per-pixel work into small slices with breathing room between them.
-    bands = 8 if pace is not None else 1
+    # Without a cache (a one-off, possibly huge image) they save memory too.
+    bands = 8 if pace is not None or cached is None else 1
     step = max(1, math.ceil(height / bands))
     for row in range(0, height, step):
         sl = slice(row, min(height, row + step))
-        sampled = sample(src, lon[sl], lat[sl])
-        v = valid[sl]
+        lon, lat, v = where(sl) if cached is None else (a[sl] for a in cached)
+        sampled = sample(src, lon, lat)
+        if part is not None:
+            for at in range(0, sampled.shape[0], 128):  # for the memory
+                _lay_on(sampled[at:at + 128], part, lon[at:at + 128],
+                        lat[at:at + 128])
         out[sl][v] = sampled[v]
         if pace is not None:
             pace()

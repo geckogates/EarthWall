@@ -12,6 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from . import clouds as clouds_module
+from . import realview
 from . import weather as weather_module
 from .hazards import fetch_hazards
 from .render import render
@@ -50,6 +51,7 @@ def view_from_settings(s: dict) -> dict:
         "resize_filter": s.get("resize_filter", "lanczos"),
         "warp_sampling": s.get("warp_sampling", "bilinear"),
         "text_scale": s.get("marker_text_scale", 1.0),
+        "real_view_detail": s.get("real_view_detail", False),
     }
 
 
@@ -60,7 +62,8 @@ class RenderWorker(QThread):
     def __init__(self, settings: dict, cities: list[dict], output_path: str,
                  width: int, height: int, apply_wallpaper: bool = True,
                  monitor_layout=None, is_preview: bool = False,
-                 paced: bool = False, data_refresher=None):
+                 paced: bool = False, data_refresher=None,
+                 one_off: bool = False, labels: bool = True):
         super().__init__()
         self.settings = settings
         self.cities = cities
@@ -86,6 +89,10 @@ class RenderWorker(QThread):
         # visual so users can see which parts of the composed map will
         # land on which physical screen in multi-monitor modes.
         self.is_preview = is_preview
+        # An image to save (gui_save_image.py); `labels` False leaves out
+        # everything that is drawn on top of the Earth.
+        self.one_off = one_off
+        self.labels = labels
         # Optional MonitorLayout snapshot. When present the render honours
         # monitors_mode / zoom / focal / void fill; when None the render
         # runs in classic single-image mode. Layout is captured on the
@@ -168,12 +175,14 @@ class RenderWorker(QThread):
                 # behaviour stays correct, just without the offline
                 # guarantee.
                 cloud_layer = None
-                if self.settings.get("live_clouds"):
+                if (self.settings.get("live_clouds")
+                        and not realview.drawn_with(self.settings)):
                     cloud_layer = clouds_module.get_cloud_layer(
                         max_age=max(5, int(self.settings.get(
                             "cloud_refresh_minutes", 180))) * 60,
                         check_newer=bool(self.settings.get(
-                            "cloud_check_on_render", False)))
+                            "cloud_check_on_render", False)),
+                        source=self.settings.get("cloud_source", "noaa"))
 
                 weather_by_city = self._gather_weather()
 
@@ -192,6 +201,14 @@ class RenderWorker(QThread):
                                 "hazard_scan_minutes", 30))) * 60)
                     except Exception:
                         storm_positions = None
+
+            view = view_from_settings(self.settings)
+            if not self.labels:
+                # The camera may still follow the strongest storm.
+                storm_positions = storm_positions or hurricanes
+                earthquakes = hurricanes = None
+                view.update(show_sun_marker=False, show_moon_marker=False,
+                            show_moon=False)
 
             # In low-usage mode, cap the render resolution to 1920x1080
             # (per axis) - the DE scales it up to the actual monitor size
@@ -226,7 +243,7 @@ class RenderWorker(QThread):
                 output_path,
                 r_w,
                 r_h,
-                self.cities,
+                self.cities if self.labels else [],
                 when=datetime.now().astimezone(),
                 map_id=self.settings.get("map_set", "blue_marble_july"),
                 center_lon=self.settings.get("center_lon", 0.0),
@@ -262,8 +279,8 @@ class RenderWorker(QThread):
                 hazard_style=self.settings.get("hazard_style"),
                 preview_show_monitor_overlay=self.is_preview,
                 low_usage=bool(self.settings.get("low_usage_mode")),
-                view=dict(view_from_settings(self.settings),
-                          storm_positions=storm_positions),
+                view=dict(view, storm_positions=storm_positions,
+                          wallpaper=self.apply_wallpaper, one_off=self.one_off),
                 pace=self._make_pacer(),
                 supersample=supersample,
                 downscale_filter=self.settings.get("downscale_filter", "lanczos"),

@@ -20,6 +20,7 @@ from . import autostart, maps as maps_module, settings as settings_module
 from .data_refresh import DataRefresher
 from .gui_city_dialog import CityDialog
 from .gui_map_dialog import ImportMapDialog
+from .gui_save_image import SaveImageButton
 from .gui_widgets import ClickJumpSlider, LabeledSlider
 from .gui_worker import RenderWorker
 from .wallpaper import pick_next_wallpaper_path
@@ -211,6 +212,8 @@ class MainWindow(QMainWindow):
         self.pause_btn.toggled.connect(self._on_pause_toggled)
         preview_btn_row.addWidget(self.status_label, stretch=1)
         preview_btn_row.addWidget(self.next_label)
+        self.save_image_btn = SaveImageButton(self)
+        preview_btn_row.addWidget(self.save_image_btn)
         preview_btn_row.addWidget(self.pause_btn)
         preview_btn_row.addWidget(refresh_btn)
         preview_layout.addLayout(preview_btn_row)
@@ -1286,14 +1289,19 @@ class MainWindow(QMainWindow):
         the base too."""
         active = self.settings.get("map_set", "blue_marble_july")
         center_lon = int(round(self.settings.get("center_lon", 0.0)))
-        key = (active, center_lon)
+        from . import realview
+        if active == realview.MAP_ID:  # its pictures change all the time
+            built = (realview.info() or {}).get("started")
+        else:
+            built = None
+        key = (active, center_lon, built)
         if getattr(self, "_raw_map_thumb_key", None) == key \
                 and getattr(self, "_raw_map_thumb", None) is not None:
             return
         # If only the longitude changed and we have a base pixmap for
         # this map, re-roll from the cached base rather than reloading
         # from disk (which is measurably slower).
-        base_key = (active, None)
+        base_key = (active, None, built)
         base = getattr(self, "_raw_map_thumb_base", None)
         if base is None or getattr(self, "_raw_map_thumb_base_key", None) != base_key:
             base = None
@@ -2345,6 +2353,11 @@ class MainWindow(QMainWindow):
         self._preview_worker.start()
         self._update_busy_indicator()
 
+    def refresher_for_renders(self):
+        """Where a render reads clouds, weather and hazards from."""
+        self.data_refresher.update_context(self.settings, self.cities)
+        return self.data_refresher
+
     def _clear_worker_ref(self) -> None:
         self._worker = None
         self._update_busy_indicator()
@@ -2360,6 +2373,7 @@ class MainWindow(QMainWindow):
             self._worker.wait(5000)
         if self._preview_worker is not None and self._preview_worker.isRunning():
             self._preview_worker.wait(5000)
+        self.save_image_btn.shutdown()
         # Signals the loop to exit; doesn't block on it (see stop()'s own
         # docstring - any in-flight fetch is left to finish on its own).
         self.data_refresher.stop()

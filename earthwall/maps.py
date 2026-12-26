@@ -68,6 +68,23 @@ def list_map_sets() -> dict[str, dict]:
                 "builtin": is_builtin,
                 "has_custom_night": night_path.exists(),
             }
+    if result:
+        # Not a file that came with the app: pictures it makes itself, all
+        # the time (realview.py). Until the first one is there, renders use
+        # the map named under "stand_in".
+        from . import realview
+        first = next(iter(result))
+        ready = realview.ready()
+        result[realview.MAP_ID] = {
+            "name": "Real view (live satellite pictures)",
+            "day_path": realview.DAY_PATH if ready else result[first]["day_path"],
+            "night_path": (realview.NIGHT_PATH if ready
+                           else result[first]["night_path"]),
+            "builtin": True,
+            "has_custom_night": True,
+            "live": ready,
+            "stand_in": None if ready else first,
+        }
     return result
 
 

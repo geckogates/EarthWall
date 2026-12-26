@@ -120,6 +120,15 @@ DEFAULTS = {
     "show_stars": False,
     "star_density": 1.0,
     "twilight_glow": False,
+    # "noaa" = built here from NOAA's hourly satellite pictures (cloudgen.py),
+    # "ready" = the ready-made map from live-cloud-maps (also the backup).
+    "cloud_source": "noaa",
+    # How often (minutes, at least 10) Real view (map_set "real_view",
+    # realview.py) fetches new satellite pictures: 100-300 MB each time.
+    "real_view_minutes": 30,
+    # A finer picture (up to 1 km) of just the area on the screen, when
+    # zoomed in far enough. The Americas only, for now.
+    "real_view_detail": False,
     # How old (minutes) the cached cloud image may get before a re-
     # download is attempted; expiry revalidates against the server's ETag
     # first, so an unchanged image costs ~1 KB, not the full ~7 MB.

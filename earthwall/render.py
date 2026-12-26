@@ -190,13 +190,13 @@ def _load_maps(map_id: str) -> tuple[Image.Image, Image.Image]:
     if map_id in _MAP_CACHE:
         return _MAP_CACHE[map_id]
 
-    available = maps_module.list_map_sets()
-    if map_id not in available:
-        map_id = next(iter(available))
-        if map_id in _MAP_CACHE:
-            return _MAP_CACHE[map_id]
+    map_id, entry = _resolve_entry(map_id)
+    if map_id in _MAP_CACHE:
+        return _MAP_CACHE[map_id]
+    if entry.get("live"):  # replaced all the time: never kept
+        return (Image.open(entry["day_path"]).convert("RGB"),
+                Image.open(entry["night_path"]).convert("RGB"))
 
-    entry = available[map_id]
     day = Image.open(entry["day_path"]).convert("RGB")
     night = Image.open(entry["night_path"]).convert("RGB")
     if night.size != day.size:
@@ -231,6 +231,7 @@ def _resolve_entry(map_id: str) -> tuple[str, dict]:
             "Maps tab (or run tools/fetch_hires_maps.py).")
     if map_id not in available:
         map_id = next(iter(available))
+    map_id = available[map_id].get("stand_in") or map_id
     return map_id, available[map_id]
 
 
@@ -269,6 +270,20 @@ def _load_maps_at(map_id: str, eq_w: int, eq_h: int,
             eq_w, eq_h = src_w, src_w // 2
 
     key = (map_id, eq_w, eq_h)
+    if entry.get("live"):
+        # Real view: a new picture every half hour or so. Only the newest
+        # one's resized copies are worth keeping, and none on disk.
+        key += (Path(entry["day_path"]).stat().st_mtime_ns,)
+        for old in [k for k in _RESIZED_CACHE if k[0] == map_id and k[3:] != key[3:]]:
+            _RESIZED_CACHE.pop(old, None)
+        if key not in _RESIZED_CACHE:
+            _store_resized(key, tuple(
+                _parallel_resize(im, (eq_w, eq_h),
+                                 RESIZE_FILTERS.get(filter_name, Image.LANCZOS),
+                                 max_workers)
+                if im.size != (eq_w, eq_h) else im
+                for im in _load_maps(map_id)))
+        return _RESIZED_CACHE[key]
     if key in _RESIZED_CACHE:
         return _RESIZED_CACHE[key]
 
@@ -512,6 +527,90 @@ def _composite_day_night(day_img: Image.Image, night_img: Image.Image,
 
     out = _parallel_apply(h, process_band, max_workers)
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+
+
+def _composite_real_view(day_img: Image.Image, night_img: Image.Image,
+                         sub_lat: float, sub_lon: float,
+                         night_view: bool = True,
+                         night_light_brightness: float = 1.0,
+                         max_workers: int | None = None,
+                         lat=None, lon=None) -> Image.Image:
+    """Real view's day and night pictures (realview.py) as they look with
+    the sun where it is now: light, not pixel values, times the height of
+    the sun. No twilight width or darkness to choose. `lat`, `lon`: of the
+    rows and columns, in degrees, if it isn't the whole world."""
+    from . import realview
+    w, h = day_img.size
+    day_arr, night_arr = np.asarray(day_img), np.asarray(night_img)
+    level = (np.arange(256) / 255.0) ** realview.GAMMA
+    day_light = (level * realview.DAY_RANGE).astype(np.float32)
+    night_light = (level * night_light_brightness).astype(np.float32)
+    to_pixel = ((np.arange(65536) / 65535.0) ** (1 / realview.GAMMA)
+                * 255 + 0.5).astype(np.uint8)
+    if lat is None:
+        lat = 90.0 - (np.arange(h) + 0.5) * 180.0 / h
+        lon = -180.0 + (np.arange(w) + 0.5) * 360.0 / w
+    lat, lon = np.radians(lat), np.radians(lon)
+    s_lat, s_lon = math.radians(sub_lat), math.radians(sub_lon)
+    cos_dlon = np.cos(lon - s_lon)[None]
+
+    def band(lo: int, hi: int) -> np.ndarray:
+        light = day_light[day_arr[lo:hi]]
+        if night_view:
+            height = (np.sin(lat[lo:hi])[:, None] * math.sin(s_lat)
+                      + np.cos(lat[lo:hi])[:, None] * math.cos(s_lat) * cos_dlon
+                      ).astype(np.float32)
+            # At sunset there is still about 1/150 of full daylight, gone
+            # some 8 degrees below the horizon.
+            sun = 0.5 * (height + np.sqrt(height * height + 0.012 ** 2))
+            t = np.clip((height + 0.14) / 0.14, 0.0, 1.0)
+            light *= (sun * t * t * (3 - 2 * t))[..., None]
+            t = np.clip(height / 0.08, 0.0, 1.0)
+            light += (night_light[night_arr[lo:hi]]
+                      * (1 - t * t * (3 - 2 * t))[..., None])
+        return to_pixel[(np.clip(light, 0.0, 1.0) * 65535).astype(np.uint16)]
+
+    return Image.fromarray(_parallel_apply(h, band, max_workers), mode="RGB")
+
+
+def _real_view_part(box, sharp: tuple[float, float], center_lon: float,
+                    sub_lat: float, sub_lon: float, night_view: bool,
+                    night_light_brightness: float,
+                    max_workers: int | None = None):
+    """Real view's finer picture of the area on the screen (realview.py,
+    "close-up"), lit for now, as projections._lay_on wants it; or None.
+    `box`: what is on the screen, `sharp`: canvas pixels per degree (across,
+    down) there."""
+    from . import realview
+    west, south, east, north = box
+    if max(sharp) < 1.1 * realview.W / 360:
+        return None  # the world picture is fine enough
+    found = realview.close_up(west + center_lon, south, east + center_lon, north)
+    if found is None:
+        return None
+    day, grid = found
+    # Not much finer than the canvas, or it would sparkle.
+    size = tuple(min(n, round(n * 1.15 * s / grid.per_degree))
+                 for n, s in zip(day.size, sharp))
+    if size != day.size:
+        day = day.resize(size, Image.LANCZOS)
+    w, h = size
+    per_x, per_y = w * grid.per_degree / grid.w, h * grid.per_degree / grid.h
+    lon = grid.west + (np.arange(w) + 0.5) / per_x
+    lat = grid.north - (np.arange(h) + 0.5) / per_y
+    k = realview.W / 360
+    left, top = (grid.west + 180) * k, (90 - grid.north) * k
+    with Image.open(realview.NIGHT_PATH) as night:
+        night = night.convert("RGB").resize(size, Image.BICUBIC, box=(
+            left, top, min(realview.W, left + grid.w / grid.per_degree * k),
+            top + grid.h / grid.per_degree * k))
+    lit = _composite_real_view(day, night, sub_lat, sub_lon, night_view,
+                               night_light_brightness, max_workers, lat, lon)
+    lit = _parallel_filter(
+        lit, ImageFilter.UnsharpMask(radius=1.5, percent=60, threshold=2),
+        pad=12, max_workers=max_workers)
+    return (np.asarray(lit), ((grid.west - center_lon + 180) % 360) - 180,
+            grid.north, per_x, per_y, realview.RIM)
 
 
 def _apply_clouds(base: Image.Image, cloud_layer: Image.Image, center_lon: float,
@@ -1388,6 +1487,13 @@ DEFAULT_VIEW = {
     # Multiplies the text size of city labels, earthquake magnitude
     # numbers, and storm names (markers/glyphs keep their own size).
     "text_scale": 1.0,
+    # Real view: lay the finer picture of a zoomed-in area on top, if there
+    # is one (realview.py). "wallpaper": this render is for the screen, so
+    # the next close-up should be of what it shows.
+    "real_view_detail": False,
+    "wallpaper": False,
+    "one_off": False,         # an image to save: keep nothing for next time
+    "supersample": 1.0,       # set by render()
 }
 
 
@@ -1740,7 +1846,8 @@ def _render_map_image(width: int, height: int, cities: list[dict],
                        view: dict | None = None,
                        pace=None,
                        timings: dict | None = None,
-                       max_render_threads: int | None = None) -> Image.Image:
+                       max_render_threads: int | None = None,
+                       shown: tuple = (0.0, 0.0, 1.0, 1.0)) -> Image.Image:
     """Produce a single (width x height) map image with day/night,
     clouds, hazard overlays, and city markers all applied. Extracted from
     render() so the independent multi-monitor branch can call it once per
@@ -1777,7 +1884,10 @@ def _render_map_image(width: int, height: int, cities: list[dict],
     pipeline stages (day/night compositing, cloud resize, sharpening,
     map loading) run at once - a "max CPU usage" throttle, not a job-size
     change (see the _parallel_* helpers near the top of this file). None
-    or 0 uses the built-in default (min(os.cpu_count(), 16))."""
+    or 0 uses the built-in default (min(os.cpu_count(), 16)).
+
+    `shown`: the part of the image that ends up on a screen (left, top,
+    right, bottom, as fractions), for callers that crop it afterwards."""
     v = dict(DEFAULT_VIEW)
     if view:
         v.update(view)
@@ -1895,6 +2005,44 @@ def _render_map_image(width: int, height: int, cities: list[dict],
             eq_h = int(eq_h * min(eff_zoom, 4.0))
         eq_w = eq_h * 2
 
+    if fill_screen:
+        fit = "extend" if v["fill_poles"] else "extend_x"
+    else:
+        fit = "fit"
+
+    # Real view: which part of the world is on the screen, how big, and is
+    # there a finer picture of it?
+    real_view = _resolve_entry(map_id)[1].get("live", False)
+    part = None
+    if real_view:
+        from . import realview
+        realview.note_used()
+        if plain_equirect:
+            box = (360 * shown[0] - 180, 90 - 180 * shown[3],
+                   360 * shown[2] - 180, 90 - 180 * shown[1])
+            sharp = width / 360, height / 180
+        else:
+            box = projections_module.visible_box(
+                proj, width, height, fit, pan_y, zoom, globe_scale_mult, shown)
+            sharp = (math.radians(projections_module.plane_scale(
+                proj, width, height, zoom, globe_scale_mult)),) * 2
+        if box is not None and v["wallpaper"]:
+            realview.note_area(when, box[0] + center_lon, box[1],
+                               box[2] + center_lon, box[3],
+                               max(sharp) / v["supersample"])
+        if box is not None and v["real_view_detail"]:
+            part = _real_view_part(
+                box, sharp, center_lon, sub_lat, sub_lon, night_view,
+                v["night_light_brightness"], max_render_threads)
+        if part is not None and not plain_equirect:
+            picture, west, north, per_x, per_y, rim = part
+            left = (box[0] - west) % 360
+            if (left >= rim and left + box[2] - box[0] <= picture.shape[1] / per_x - rim
+                    and box[3] <= north - rim
+                    and box[1] >= north - picture.shape[0] / per_y + rim):
+                eq_w, eq_h = 2048, 1024  # none of the world picture shows
+        _mark("close_up")
+
     filter_name = "bilinear" if low_usage else v["resize_filter"]
     day_img, night_img = _load_maps_at(map_id, eq_w, eq_h,
                                        cap_to_source=not plain_equirect,
@@ -1911,7 +2059,12 @@ def _render_map_image(width: int, height: int, cities: list[dict],
         moon_illum = illuminated_fraction(moon_phase(when))
 
     day_night_mask = None
-    if night_view:
+    if real_view:
+        composite = _composite_real_view(
+            day_img, night_img, sub_lat, sub_lon, night_view,
+            v["night_light_brightness"], max_render_threads)
+        cloud_layer = None  # the clouds are in the pictures
+    elif night_view:
         # Computed once here (rather than letting _composite_day_night
         # compute its own internally) so the identical mask needed below
         # for the cloud night-darken layer doesn't pay for a second,
@@ -1961,6 +2114,9 @@ def _render_map_image(width: int, height: int, cities: list[dict],
 
     if plain_equirect:
         final = composite
+        if part is not None:
+            projections_module.lay_on_flat(final, part)
+            _mark("close_up")
 
         def xy_fn(lon: float, lat: float):
             return _lonlat_to_xy(lon, lat, width, height, center_lon)
@@ -1972,10 +2128,6 @@ def _render_map_image(width: int, height: int, cities: list[dict],
                                             float(v["star_density"]),
                                             background)
             _mark("star_field")
-        if fill_screen:
-            fit = "extend" if v["fill_poles"] else "extend_x"
-        else:
-            fit = "fit"
         # The warp grid only depends on these view parameters, so repeat
         # renders of an unchanged view can reuse it (projections caches
         # per cache_key). The perspective distance and scale multiplier
@@ -1989,7 +2141,9 @@ def _render_map_image(width: int, height: int, cities: list[dict],
         final, to_xy = projections_module.reproject(
             composite, proj, width, height, background, background_layer,
             zoom=zoom, fit=fit, pan_y=pan_y, sampling=v["warp_sampling"],
-            pace=pace, cache_key=warp_key, scale_mult=globe_scale_mult)
+            pace=pace, cache_key=None if v["one_off"] else warp_key,
+            scale_mult=globe_scale_mult,
+            part=part)
         _mark("projection_warp")
 
         def xy_fn(lon: float, lat: float):
@@ -2123,18 +2277,10 @@ def _render_monitor_view(monitor, monitor_config: dict, global_center_lon: float
     render_w = max(1, int(round(mw * zoom)))
     render_h = max(1, int(round(mh * zoom)))
 
-    img = _render_map_image(render_w, render_h, cities, when, sub_lat, sub_lon,
-                             map_id, m_lon, twilight_width_deg, night_darkness,
-                             cloud_layer, cloud_opacity, cloud_density,
-                             night_view, temp_units, weather_by_city,
-                             earthquakes, hurricanes, hazard_style,
-                             low_usage=low_usage, view=view, pace=pace,
-                             max_render_threads=max_render_threads)
-
     # Offset in pixels for this render's canvas.
     off_x = int(round(pos_x_frac * mw))
     off_y = int(round(pos_y_frac * mh))
-
+    shown = (0.0, 0.0, 1.0, 1.0)
     if zoom > 1.0:
         # Centre-crop to monitor size; latitude focal shifts the crop
         # window vertically, and the position offset shifts it further.
@@ -2142,6 +2288,18 @@ def _render_monitor_view(monitor, monitor_config: dict, global_center_lon: float
         crop_y = (render_h - mh) // 2 - int(round(m_lat / 90.0 * (render_h - mh) / 2)) - off_y
         crop_x = max(0, min(render_w - mw, crop_x))
         crop_y = max(0, min(render_h - mh, crop_y))
+        shown = (crop_x / render_w, crop_y / render_h,
+                 (crop_x + mw) / render_w, (crop_y + mh) / render_h)
+
+    img = _render_map_image(render_w, render_h, cities, when, sub_lat, sub_lon,
+                             map_id, m_lon, twilight_width_deg, night_darkness,
+                             cloud_layer, cloud_opacity, cloud_density,
+                             night_view, temp_units, weather_by_city,
+                             earthquakes, hurricanes, hazard_style,
+                             low_usage=low_usage, view=view, pace=pace,
+                             max_render_threads=max_render_threads, shown=shown)
+
+    if zoom > 1.0:
         img = img.crop((crop_x, crop_y, crop_x + mw, crop_y + mh))
     elif zoom < 1.0:
         # Pad to monitor size with the monitor's void fill; the offset
@@ -2345,6 +2503,7 @@ def render(output_path: str | Path, width: int, height: int,
     if supersample > 1.0:
         width = round(width * supersample)
         height = round(height * supersample)
+        view = dict(view or {}, supersample=supersample)
 
     # Resolve a tracking center_mode into concrete coordinates once, up
     # front, so every monitor mode below sees the same resolved center.
@@ -2440,12 +2599,18 @@ def render(output_path: str | Path, width: int, height: int,
         else:
             map_x = (virtual_w - map_w) // 2
             map_y = (virtual_h - map_h) // 2 + int(round(center_lat / 90.0 * map_h / 2))
+        # (Tiled copies of the map aren't counted.)
+        shown = (min(1.0, max(0.0, -map_x / map_w)),
+                 min(1.0, max(0.0, -map_y / map_h)),
+                 min(1.0, max(0.0, (virtual_w - map_x) / map_w)),
+                 min(1.0, max(0.0, (virtual_h - map_y) / map_h)))
         map_img = _render_map_image(
             map_w, map_h, cities, when, sub_lat, sub_lon, map_id, center_lon,
             twilight_width_deg, night_darkness, cloud_layer, cloud_opacity,
             cloud_density, night_view, temp_units, weather_by_city,
             earthquakes, hurricanes, hazard_style, low_usage,
             view=view, pace=pace, max_render_threads=max_render_threads,
+            shown=shown,
         )
         composite = _compose_multi_monitor(
             map_img, virtual_w, virtual_h, map_w, map_h, map_x, map_y,

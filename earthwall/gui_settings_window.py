@@ -40,6 +40,7 @@ from . import clouds as clouds_module
 from . import hazards as hazards_module
 from . import maps as maps_module
 from . import projections as projections_module
+from . import realview
 from . import settings as settings_module
 from .gui_main_window import MainWindow, WALLPAPER_BASE, PREVIEW_OUTPUT, \
     PREVIEW_DEBOUNCE_MS
@@ -209,7 +210,8 @@ class SettingsWindow(MainWindow):
         self.night_view_check.setText("Day && night")
         night_side_box.deleteLater()
         _take_widget(self.clouds_check)
-        self.clouds_check.setToolTip(self.clouds_check.text())
+        self.clouds_check.setToolTip(
+            "Overlay near-real-time cloud cover (needs internet)")
         self.clouds_check.setText("Live clouds")
         _take_widget(self.hurricanes_check)
         self.hurricanes_check.setToolTip(self.hurricanes_check.text())
@@ -297,7 +299,9 @@ class SettingsWindow(MainWindow):
         ml_layout = QVBoxLayout(ml_page)
 
         map_box = QGroupBox("World map")
-        map_row = QHBoxLayout(map_box)
+        map_column = QVBoxLayout(map_box)
+        map_row = QHBoxLayout()
+        map_column.addLayout(map_row)
         map_row.addWidget(QLabel("Render:"))
         self.map_combo = QComboBox()
         self.map_combo.setSizeAdjustPolicy(
@@ -311,6 +315,44 @@ class SettingsWindow(MainWindow):
         manage_maps_btn.clicked.connect(
             lambda _=False: self._maps_dialog.exec())
         map_row.addWidget(manage_maps_btn)
+
+        # Only shown with Real view chosen (_refresh_real_view_row).
+        self.real_view_row = QWidget()
+        real_column = QVBoxLayout(self.real_view_row)
+        real_column.setContentsMargins(0, 0, 0, 0)
+        real_row = QHBoxLayout()
+        real_column.addLayout(real_row)
+        self.real_view_status = QLabel("")
+        self.real_view_status.setWordWrap(True)
+        self.real_view_status.setStyleSheet("color:#888;")
+        real_row.addWidget(self.real_view_status, stretch=1)
+        real_row.addWidget(QLabel("New pictures every"))
+        self.real_view_minutes = QComboBox()
+        for minutes in (10, 20, 30, 60, 120, 180):
+            self.real_view_minutes.addItem(
+                f"{minutes} min" if minutes < 60 else f"{minutes // 60} h",
+                userData=minutes)
+        self.real_view_minutes.setToolTip(
+            "Each time, 100-300 MB is downloaded and one processor core "
+            "works for one or two minutes, in the background. Nothing is "
+            "fetched while the wallpaper isn't being updated.")
+        self.real_view_minutes.currentIndexChanged.connect(
+            self._on_real_view_minutes)
+        real_row.addWidget(self.real_view_minutes)
+        detail_row = QHBoxLayout()
+        real_column.addLayout(detail_row)
+        self.real_view_detail = QCheckBox("Finer detail when zoomed in")
+        self.real_view_detail.setToolTip(
+            "Zoomed in about 3 times or more, the wallpaper's own part of "
+            "the world is fetched as sharp as the satellite saw it, up to "
+            "1 km per pixel instead of 5. For North and South America, in "
+            "daylight. Far zoomed in, it adds up to about 200 MB each time.")
+        self.real_view_detail.toggled.connect(self._on_real_view_detail)
+        detail_row.addWidget(self.real_view_detail)
+        self.real_view_detail_status = QLabel("")
+        self.real_view_detail_status.setStyleSheet("color:#888;")
+        detail_row.addWidget(self.real_view_detail_status, stretch=1)
+        map_column.addWidget(self.real_view_row)
         ml_layout.addWidget(map_box)
 
         layers_box = QGroupBox("Layers")
@@ -615,6 +657,34 @@ class SettingsWindow(MainWindow):
                 self.map_list.setCurrentItem(item)
                 break
 
+    def _on_real_view_minutes(self, *_a) -> None:
+        if self._initializing:
+            return
+        self.settings["real_view_minutes"] = self.real_view_minutes.currentData()
+        settings_module.save_settings(self.settings)
+        self.data_refresher.update_context(self.settings, self.cities)
+
+    def _on_real_view_detail(self, on: bool) -> None:
+        if self._initializing:
+            return
+        self.settings["real_view_detail"] = bool(on)
+        settings_module.save_settings(self.settings)
+        self.data_refresher.update_context(self.settings, self.cities)
+        self._refresh_real_view_row()
+
+    def _refresh_real_view_row(self) -> None:
+        chosen = self.settings.get("map_set") == realview.MAP_ID
+        if self.real_view_row.isHidden() == chosen:
+            self.real_view_row.setVisible(chosen)
+        if not chosen:
+            return
+        text = realview.status_text()
+        if self.real_view_status.text() != text:
+            self.real_view_status.setText(text)
+        text = realview.close_up_text(self.settings)
+        if self.real_view_detail_status.text() != text:
+            self.real_view_detail_status.setText(text)
+
     # ------------------------------------------------- upstream overrides
     def _refresh_map_list(self) -> None:
         super()._refresh_map_list()
@@ -632,6 +702,8 @@ class SettingsWindow(MainWindow):
 
     def _on_map_selected(self, current, _prev) -> None:
         super()._on_map_selected(current, _prev)
+        if hasattr(self, "_layer_status"):
+            self._refresh_layer_status()
         if current is not None and hasattr(self, "map_combo"):
             self.map_combo.blockSignals(True)
             idx = self.map_combo.findData(current.data(Qt.UserRole))
@@ -669,6 +741,15 @@ class SettingsWindow(MainWindow):
         self.text_scale_slider.setValue(pct)
         self.text_scale_value.setText(f"{pct}%")
         self.text_scale_slider.blockSignals(False)
+        self.real_view_minutes.blockSignals(True)
+        idx = self.real_view_minutes.findData(
+            int(self.settings.get("real_view_minutes", 30)))
+        self.real_view_minutes.setCurrentIndex(idx if idx >= 0 else 2)
+        self.real_view_minutes.blockSignals(False)
+        self.real_view_detail.blockSignals(True)
+        self.real_view_detail.setChecked(
+            bool(self.settings.get("real_view_detail", False)))
+        self.real_view_detail.blockSignals(False)
         self._refresh_layer_status()
         self._refresh_city_summary()
 
@@ -677,26 +758,35 @@ class SettingsWindow(MainWindow):
         if not self._initializing and hasattr(self, "_layer_status"):
             self._refresh_layer_status()
 
+    def _cloud_status_text(self) -> str:
+        s = self.settings
+        if realview.drawn_with(s):
+            return "Real view has its own"
+        if not s.get("live_clouds"):
+            return "off"
+        age = clouds_module.cloud_data_age_seconds()
+        if age is None:
+            return "on - not downloaded yet"
+        text = (f"on - data {int(age // 60)} min old" if age < 3600
+                else f"on - data {age / 3600:.1f} h old")
+        if (s.get("cloud_source", "noaa") == "noaa"
+                and clouds_module.cloud_source_showing() == "ready"):
+            text += " (backup source)"
+        return text
+
     def _refresh_layer_status(self) -> None:
         s = self.settings
-        if s.get("night_view", True):
+        self._refresh_real_view_row()
+        if s.get("night_view", True) and realview.drawn_with(s):
+            self._layer_status["daynight"].setText("as the sun really stands")
+        elif s.get("night_view", True):
             self._layer_status["daynight"].setText(
                 f"twilight {int(s.get('twilight_width_deg', 7))}°, "
                 f"darkness {int(s.get('night_darkness', 0.85) * 100)}%")
         else:
             self._layer_status["daynight"].setText("off - full daylight map")
 
-        if s.get("live_clouds"):
-            age = clouds_module.cloud_data_age_seconds()
-            if age is None:
-                text = "on - not downloaded yet"
-            elif age < 3600:
-                text = f"on - data {int(age // 60)} min old"
-            else:
-                text = f"on - data {age / 3600:.1f} h old"
-            self._layer_status["clouds"].setText(text)
-        else:
-            self._layer_status["clouds"].setText("off")
+        self._layer_status["clouds"].setText(self._cloud_status_text())
 
         parts = []
         if s.get("show_hurricanes"):
@@ -715,6 +805,26 @@ class SettingsWindow(MainWindow):
 
         self._layer_status["sky"].setText(self.sky_panel.summary())
         self._layer_status["moon"].setText(self.moon_panel.summary())
+
+    def _on_clock_tick(self) -> None:
+        """Upstream's once-a-second tick, plus the clouds' age."""
+        super()._on_clock_tick()
+        if self.isVisible() and hasattr(self, "_layer_status"):
+            self._refresh_real_view_row()
+            text = self._cloud_status_text()
+            if self._layer_status["clouds"].text() != text:
+                self._layer_status["clouds"].setText(text)
+
+    def refresher_for_renders(self):
+        return self._refresher_if_ready()
+
+    def _refresher_if_ready(self):
+        """The background refresher for a render to read from, or None (=
+        fetch in the render itself) until it has been through every feed
+        once - or the first wallpaper after launch would lack them."""
+        self.data_refresher.update_context(self.settings, self.cities)
+        ready = self.data_refresher.snapshot()["complete"]
+        return self.data_refresher if ready else None
 
     def _on_display_power(self, on: bool) -> None:
         if on and self._update_pending:
@@ -769,6 +879,7 @@ class SettingsWindow(MainWindow):
             width, height, apply_wallpaper=True,
             monitor_layout=self._render_layout(),
             paced=paced,
+            data_refresher=self._refresher_if_ready(),
         )
         self._worker.finished_ok.connect(self._on_render_done)
         self._worker.finished_err.connect(self._on_render_error)
@@ -789,6 +900,7 @@ class SettingsWindow(MainWindow):
             pw, ph, apply_wallpaper=False,
             monitor_layout=self._render_layout(),
             is_preview=True,
+            data_refresher=self._refresher_if_ready(),
         )
         self._preview_worker.finished_ok.connect(self._on_preview_render_done)
         self._preview_worker.finished_err.connect(self._on_render_error)

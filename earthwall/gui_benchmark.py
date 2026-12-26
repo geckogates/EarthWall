@@ -175,7 +175,8 @@ class BenchmarkWorker(QThread):
         if s.get("live_clouds"):
             try:
                 from . import clouds as clouds_module
-                cloud_layer = clouds_module.get_cloud_layer(timeout=5.0)
+                cloud_layer = clouds_module.get_cloud_layer(
+                    source=s.get("cloud_source", "noaa"), cached_only=True)
             except Exception:  # noqa: BLE001 - quiet-failure like everywhere else
                 cloud_layer = None
 

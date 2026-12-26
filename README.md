@@ -73,6 +73,9 @@ adds on top of [sungam3d/EarthWall](https://github.com/sungam3d/EarthWall):
 
 ### Live preview and updates
 
+- **Save Image** — what the wallpaper shows now as a 4K or 8K picture
+  (PNG or JPEG), with or without the labels (cities, storms,
+  earthquakes, sun and moon markers).
 - **Live preview** of the current render, matched to your screen's
   aspect ratio (no resizing or flicker as settings change), with a
   one-click "Update Now", a pause/resume toggle, and a countdown to the
@@ -111,13 +114,31 @@ adds on top of [sungam3d/EarthWall](https://github.com/sungam3d/EarthWall):
 - **Night-side toggle** — turn the whole day/night effect off for a
   flat, evenly-lit daytime map everywhere, if you prefer it.
 - **Live cloud overlay** (optional) — a free, near-real-time global
-  cloud layer that updates every ~3 hours. Two independent controls:
+  cloud layer, built by EarthWall itself from NOAA's hourly satellite
+  pictures (or, if you prefer, a ready-made map that updates every ~3
+  hours; it is also the backup). Two independent controls:
   **opacity** (how solid the cloud appears) and **density** (how much
   of the sky is covered — thins the wispy cloud away first, keeping
   storm cores, so you get visible weather without the whole map being
   blanked out under overcast). If a refresh fails (offline, service
   hiccup), the last good cloud layer keeps being used rather than
   clouds blinking off.
+- **Real view** (optional, last in the World map list) — no pre-rendered
+  map and no painted-on clouds, but the Earth as weather satellites
+  photographed it in the last half hour, in the colours of NASA's EPIC
+  camera. Five satellites cover the day side (GOES-18 and -19,
+  Himawari-9, GK-2A, Meteosat). The night side shows city lights (from
+  the last nights' low-orbit pictures) under the clouds of now. New
+  pictures every 30 minutes (10 minutes to 3 hours to choose from), made
+  by a separate low-priority process, and only while Real view is in
+  use. Each set is a download of about 220 MB (some 10 GB a day at 30
+  minutes) and one or two minutes of processor time. The picture has
+  5 km per pixel, so on a 4K screen it is sharp up to about 2x zoom.
+- **Finer detail when zoomed in** (optional, for Real view) — from
+  about 3x zoom on a 4K screen, the part of the world on your wallpaper
+  is fetched as sharp as the satellite saw it, up to 1 km per pixel. For
+  North and South America, in daylight. Up to about 6x zoom it costs no
+  extra download; beyond that, up to about 200 MB each time.
 
 ### Multiple monitors
 
@@ -308,6 +329,17 @@ switching between the two is seamless.
 - `earthwall/clouds.py` fetches the optional live cloud layer, with
   atomic writes, thread-safe access, and a last-known-good fallback so
   clouds never randomly blink off between updates.
+- `earthwall/cloudgen.py` builds that layer from NOAA's hourly GMGSI
+  satellite mosaic: infrared plus visible light, each compared with a
+  clear-sky picture of the same place and time of day from the last 8
+  days, so snow, desert and cold ground don't show up as cloud.
+- `earthwall/realview.py` makes the two pictures behind Real view, day
+  and night, out of the satellites' own measurements: it takes out the
+  haze and the low sun, puts the satellites together, fills what none
+  of them can see, and matches the tones to photographs of the whole
+  Earth. `render.py` puts the sun back in for the minute it draws. Zoomed
+  in, `render.py` tells it which area is on the screen, and it can add a
+  finer picture of just that area, which is laid over the world picture.
 - `earthwall/weather.py` fetches per-city weather from Open-Meteo, with
   a per-city cache, retry backoff, and a non-blocking cached-read API
   for the GUI status column.
@@ -342,8 +374,18 @@ switching between the two is seamless.
 
 Day and night map imagery is NASA's public-domain "Blue Marble" and
 "Black Marble" (city lights) datasets. The optional live cloud layer is
-sourced from the free [live-cloud-maps](https://github.com/matteason/live-cloud-maps)
-project, built on public satellite data. Weather data comes from
+built from NOAA's public-domain
+[GMGSI](https://registry.opendata.aws/noaa-gmgsi/) satellite mosaic, with
+the free [live-cloud-maps](https://github.com/matteason/live-cloud-maps)
+project, built on public satellite data, as the alternative and backup.
+Real view uses NOAA's GOES pictures, Himawari pictures of the Japan
+Meteorological Agency and GK-2A pictures of the Korea Meteorological
+Administration (all through
+[NOAA Open Data Dissemination](https://www.noaa.gov/nodd)), modified
+[EUMETSAT](https://view.eumetsat.int) Meteosat data, and VIIRS pictures
+from [NASA GIBS](https://www.earthdata.nasa.gov/gibs). Its tones were
+matched to photographs of [NASA EPIC](https://epic.gsfc.nasa.gov).
+Weather data comes from
 [Open-Meteo](https://open-meteo.com), a free weather API released under
 CC BY 4.0. Earthquake data is from the U.S. Geological Survey (USGS)
 Earthquake Hazards Program, and active tropical-cyclone data from NOAA's
