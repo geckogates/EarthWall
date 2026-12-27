@@ -140,6 +140,32 @@ adds on top of [sungam3d/EarthWall](https://github.com/sungam3d/EarthWall):
   North and South America, in daylight. Up to about 6x zoom it costs no
   extra download; beyond that, up to about 200 MB each time.
 
+### Views for your phone and other devices
+
+- **Remote tab** — choose a port, a user name and a password, and other
+  devices can fetch the Earth of this moment (Real view) from this
+  computer in any size. Off until you turn it on. While it is on, new
+  satellite pictures are made every hour even if nobody asks, and as
+  often as you chose for Real view while devices do.
+- **A page for the browser** — shape (flat map or globe), the day side or
+  a place of your choice, zoom and size. A quick, slightly blurry view
+  follows as you drag, a small world map shows which part you get, and
+  the sharp picture comes when you stop. Download it or copy its link.
+- **A plain link for apps and scripts** — see
+  [Fetching views](#fetching-views-from-other-devices).
+- **Android wallpaper** — the app in `android/` puts the day side on your
+  phone, pole to pole as high as its screen, and fetches a new picture
+  every 10 to 60 minutes. The phone computes nothing and fetches only
+  while you can see the wallpaper. In the app, tap the picture to look
+  around on the whole screen: drag the map or spin the globe, pinch to
+  zoom, move the globe up or down with two fingers, and stop for a second
+  to get that view sharp. The wallpaper stays
+  as it is until you tap "Use this view".
+- **Made to stand the internet** — https only, nothing without the login,
+  and nothing but these pictures to be had. After 5 wrong passwords an
+  address is locked out for 15 minutes, twice as long every further time;
+  many addresses guessing together are slowed down as one.
+
 ### Multiple monitors
 
 - **Full multi-monitor support** with three modes: **Mirror** (the same
@@ -295,6 +321,50 @@ is optional. Give it a name and hit OK — it becomes another entry in
 the map list, selectable and deletable like any other (built-in maps
 can't be deleted).
 
+## Fetching views from other devices
+
+Turn it on in the **Remote** tab ("Make one up" gives you a password
+nobody can guess). On Windows, "Open the Port" there lets other devices
+through Windows' own firewall, for this program and port only. Then open
+one of the addresses shown there in a browser. The browser warns the first
+time, because your computer made its https certificate itself. Then sign
+in; the browser stays signed in for 30 days, or until you change the
+password.
+
+The link that gives a picture:
+
+```bash
+curl -k -u name:password -o earth.jpg \
+  "https://your-computer:18785/view.jpg?w=1440&h=3120"
+```
+
+| Setting | Meaning |
+|---|---|
+| `w`, `h` | size in pixels, up to 7680 x 4320 in all |
+| `shape` | `flat` (default: the map is as high as the picture) or `globe` |
+| `center` | `sun` (default: the day side) or a longitude, -180 to 180 |
+| `shift` | degrees the middle is moved east (negative: west), for a view that follows the sun off-centre |
+| `lat` | latitude in the middle |
+| `zoom` | 0.5 to 8 |
+| `up` | globe only: moved up (negative: down) by this percentage of the picture's height |
+| `q` | JPEG or WebP quality, 90 if not given |
+
+`view.png` and `view.webp` work too, and `status.json` tells how old the
+satellite pictures are. Ask with the `ETag` of the last answer
+(`If-None-Match`) and an unchanged picture isn't sent again.
+
+From outside your home, use a VPN, or forward the port in your router to
+this computer. `-k` above skips checking who answers; the Android app does
+check, by the code that the Remote tab shows.
+
+### The Android app
+
+Open `android/` in Android Studio, or run `gradle assembleRelease` in it
+(Gradle 8.14, JDK 21), and install the APK; the browser page then offers
+it for download, too. In the app, type the address,
+user name and password from the Remote tab, compare the code, and tap
+"Set as wallpaper". Android 13 or newer.
+
 ## Advanced / headless use (no GUI)
 
 The original command-line tool still works standalone, useful for
@@ -340,6 +410,14 @@ switching between the two is seamless.
   Earth. `render.py` puts the sun back in for the minute it draws. Zoomed
   in, `render.py` tells it which area is on the screen, and it can add a
   finer picture of just that area, which is laid over the world picture.
+- `earthwall/remote.py` is the small https server behind the Remote tab
+  (`gui_remote_tab.py`): login, lock-outs, and cutting views out of Real
+  view's two pictures. `assets/remote.html` is its page. While devices ask
+  for views, `realview.py` keeps making new pictures even if your own
+  wallpaper shows another map. `earthwall/firewall.py` opens the port in
+  Windows' firewall.
+- `android/` is the phone's live wallpaper: it fetches a finished picture
+  and shows it.
 - `earthwall/weather.py` fetches per-city weather from Open-Meteo, with
   a per-city cache, retry backoff, and a non-blocking cached-read API
   for the GUI status column.

@@ -73,6 +73,7 @@ NIGHT_PATH = DIR / "night.jpg"
 CLOSE_UP_PATH = DIR / "detail.jpg"
 META_PATH = DIR / "meta.json"
 ERROR_PATH = DIR / "error.txt"
+BORDERS_PATH = DIR / "borders.npz"
 
 W, H = 8192, 4096          # 5 km per pixel at the equator
 DAY_RANGE = 1.25           # linear light that day.jpg's white stands for
@@ -104,11 +105,12 @@ _MTG_TABLE = (
     [.012, .032, .045, .063, .084, .113, .157, .205, .257, .324, .423, .560, .703, .90, 1.13],
     [.020, .042, .050, .068, .093, .123, .168, .215, .266, .338, .432, .561, .688, .88, 1.10])
 
-# name: (longitude above which it hangs, west border, east border, how much
-# clear air scatters in each of the bands that are read)
+# name: (longitude for which its pictures are drawn, west border, east border,
+# how much clear air scatters in each of the bands that are read). GOES-19
+# itself hangs at -75.2; with that number its pictures land 20 km too far west.
 SATELLITES = {
     "GOES-18": (-137.0, -178.2, -106.1, (0.184, 0.053, 0.016)),
-    "GOES-19": (-75.2, -106.1, -37.6, (0.184, 0.053, 0.016)),
+    "GOES-19": (-75.0, -106.1, -37.6, (0.184, 0.053, 0.016)),
     "Meteosat": (0.0, -37.6, 62.0, ()),
     "GK-2A": (128.2, 62.0, 95.0, (0.184, 0.132, 0.001)),
     "Himawari-9": (140.7, 95.0, 181.8, (0.184, 0.132, 0.001, 0.0)),
@@ -778,6 +780,14 @@ _COLOUR = ("VIIRS_NOAA21_CorrectedReflectance_TrueColor",
 _KEEP_DAYS = 8
 
 
+def _to_the_edge(picture: Image.Image) -> np.ndarray:
+    """The server darkens the first column, at the date line, as if there
+    were nothing beyond it: a thin dark line across Antarctica."""
+    out = np.array(picture.convert("RGB"))
+    out[:, 0] = out[:, 1]
+    return out
+
+
 def _gibs(layer: str, day: dt.date, keep: bool) -> np.ndarray | None:
     """A world picture of one day (rows, columns, RGB), or None if there is
     none. Days that are over stay on disk."""
@@ -786,7 +796,7 @@ def _gibs(layer: str, day: dt.date, keep: bool) -> np.ndarray | None:
     if keep and path.exists():
         try:
             with Image.open(path) as im:
-                return np.asarray(im.convert("RGB"))
+                return _to_the_edge(im)
         except OSError:
             pass
     data = _fetch(_GIBS, 200, params={
@@ -804,7 +814,7 @@ def _gibs(layer: str, day: dt.date, keep: bool) -> np.ndarray | None:
         tmp = path.with_suffix(f".{os.getpid()}.tmp")
         im.save(tmp, "JPEG", quality=93)
         os.replace(tmp, path)
-    return out
+    return _to_the_edge(im)
 
 
 def _tidy_days(today: dt.date) -> None:
@@ -955,14 +965,143 @@ def _light(name: str, grid: _Grid, when: dt.datetime, clouds: np.ndarray,
     return where, np.nan_to_num(refl), weight.astype(np.float32), t, wind
 
 
+# Two satellites see a mountain or a high cloud from opposite sides, so on the
+# map they have it in two places, up to 30 km apart. Simply mixed over the
+# whole width of a border, everything high would show twice. So only what is
+# broad is mixed that wide (their colours differ a little); the details come
+# from one satellite up to a line, from the other beyond it. The line goes
+# where the two differ least.
+_BROAD = 2.0       # degrees: what is wider than this gets mixed
+_STEP = 8          # the broad part is kept with this many pixels as one
+_LINE = 0.25       # degrees either side of the line
+_ALIKE = 0.08, 0.22  # how far two satellites may differ for a line
+
+
+def _wide(lon, border: float):
+    """How much the satellite in the east counts there."""
+    return _ramp(lon, border - FEATHER, border + FEATHER).astype(np.float32)
+
+
+def _blur(a: np.ndarray, sigma: float) -> np.ndarray:
+    n = math.ceil(3 * sigma)
+    kernel = np.exp(-0.5 * (np.arange(-n, n + 1) / sigma) ** 2)
+    kernel = (kernel / kernel.sum()).astype(np.float32)
+    for axis in (0, 1):
+        pad = [(n, n) if i == axis else (0, 0) for i in range(a.ndim)]
+        full = np.pad(a, pad)
+        a = sum(k * np.take(full, range(i, i + a.shape[axis]), axis)
+                for i, k in enumerate(kernel))
+    return a
+
+
+def _find_line(border: float, lat, lon, west, east) -> dict:
+    """What _one_eyed needs for one border. `west`, `east`: (light, weight
+    without the border's) of the two satellites there."""
+    both = np.minimum(west[1], east[1])
+    h, w = (n // _STEP * _STEP for n in both.shape)
+
+    def small(a):
+        a = a[:h, :w]
+        return a.reshape(h // _STEP, _STEP, w // _STEP, _STEP, *a.shape[2:]).mean((1, 3))
+
+    seen = small((both > 0).astype(np.float32))
+    sigma = _BROAD * W / 360 / _STEP
+    share = np.maximum(_blur(seen, sigma), 1e-3)[..., None]
+    parts = [small(light * (both > 0)[..., None]) for light, _ in (west, east)]
+    broad = [_blur(part, sigma) / share for part in parts]
+    # What is only seen from another side evens out within half a degree. If
+    # something remains, they really disagree (one has the sun just rising,
+    # say, and the sea grey): a line would show, so there it stays mixed.
+    remains = _blur(parts[0] - parts[1] - (broad[0] - broad[1]) * seen[..., None], 1.2)
+    dark = np.maximum(np.minimum(*parts).mean(2), 0)  # there the eye sees more
+    alike = 1 - _ramp(np.abs(remains).max(2) / (0.05 + dark), *_ALIKE)
+    alike = _blur(alike, 2.0) / _blur(np.ones_like(alike), 2.0)
+
+    # The cheapest way from north to south, one column aside per row at most.
+    near = np.abs(lon - border) < 0.7 * FEATHER
+    differ = np.abs(np.sqrt(np.maximum(west[0], 0))
+                    - np.sqrt(np.maximum(east[0], 0))).sum(2) * both
+    cost = _blur(differ[:, near], 1.5) + 0.004 * np.abs(lon[near] - border) / FEATHER
+    sums = cost.copy()
+    for y in range(1, len(sums)):
+        before = np.pad(sums[y - 1], 1, constant_values=np.inf)
+        sums[y] += np.minimum(np.minimum(before[:-2], before[2:]) + 0.002, before[1:-1])
+    line = np.empty(len(sums), int)
+    line[-1] = sums[-1].argmin()
+    for y in range(len(sums) - 2, -1, -1):
+        a = max(0, line[y + 1] - 1)
+        line[y] = a + sums[y, a:line[y + 1] + 2].argmin()
+    return {"border": border, "lat": lat, "line": lon[near][line].astype(np.float32),
+            "small_lat": lat[:h].reshape(-1, _STEP).mean(1),
+            "small_lon": lon[:w].reshape(-1, _STEP).mean(1),
+            "both": (small(both) * alike).astype(np.float32), "west": broad[0], "east": broad[1]}
+
+
+def _one_eyed(line: dict, side: str, lat, lon, light, weight) -> np.ndarray:
+    """What to add to light x weight of the satellite on that side, so that
+    the details no longer get mixed over the whole border."""
+    def there(a):  # the small picture `a`, at these places
+        out = []
+        for at, have in ((-lat, -line["small_lat"]), (lon, line["small_lon"])):
+            x = np.clip(np.interp(at, have, np.arange(len(have))), 0, len(have) - 1)
+            i = np.minimum(x.astype(int), len(have) - 2)
+            out.append((i, (x - i).astype(np.float32)))
+        (y, fy), (x, fx) = out
+        a = a[y] * (1 - fy).reshape(-1, *[1] * (a.ndim - 1)) \
+            + a[y + 1] * fy.reshape(-1, *[1] * (a.ndim - 1))
+        fx = fx.reshape(1, -1, *[1] * (a.ndim - 2))
+        return a[:, x] * (1 - fx) + a[:, x + 1] * fx
+
+    middle = np.interp(-lat, -line["lat"], line["line"])[:, None]
+    wide = _wide(lon, line["border"])[None]
+    narrow = _ramp(lon[None], middle - _LINE, middle + _LINE).astype(np.float32)
+    if side == "west":
+        wide, narrow = 1 - wide, 1 - narrow
+    alone = weight / np.maximum(wide, 1e-3)
+    return ((light - there(line[side]))
+            * ((narrow - wide) * np.minimum(alone, there(line["both"])))[..., None])
+
+
+def _at_borders(name: str, lon: np.ndarray):
+    """The borders of a satellite in these columns: (longitude, its side of
+    it, its columns there, their longitudes, counted on past 180)."""
+    for side, border in (("east", SATELLITES[name][1]), ("west", SATELLITES[name][2])):
+        border = round((border + 180) % 360 - 180, 1)
+        off = (lon - border + 180) % 360 - 180
+        columns = np.where(np.abs(off) < FEATHER - 0.1)[0]
+        if columns.size > 1:
+            yield border, side, columns, border + off[columns]
+
+
+def _sharpen_border(total, sides: dict, name: str, where, light, w) -> dict:
+    """Called for one satellite after the other: once both of a border are
+    in `total`, makes it _one_eyed. {border: its line}, for the close-up."""
+    rows, cols = where[0][:, 0], where[1][0]
+    lat, lines = _WORLD.lat[rows], {}
+    for border, side, some, lon in _at_borders(name, _WORLD.lon[cols]):
+        sides.setdefault(border, {})[side] = light[:, some], w[:, some], cols[some]
+        if len(sides[border]) < 2:
+            continue
+        pair, wide = sides.pop(border), _wide(lon, border)
+        lines[border] = line = _find_line(border, lat, lon, *(
+            (pair[k][0], pair[k][1] / np.maximum(share, 1e-3))
+            for k, share in (("west", 1 - wide), ("east", wide))))
+        for k, (part, share, at) in pair.items():
+            total[np.ix_(rows, at)] += _one_eyed(line, k, lat, lon, part, share)
+    return lines
+
+
 def _gather(when: dt.datetime, clouds: np.ndarray, wet: np.ndarray,
             log=lambda *a: None):
     """All satellites laid together: (sum of light x weight, weight,
-    {satellite: its time or what went wrong}, {satellite: wind})."""
+    {satellite: its time or what went wrong}, {satellite: wind}, {border:
+    its line, see _find_line})."""
     total = np.zeros((H, W, 3), np.float32)
     weight = np.zeros((H, W), np.float32)
     report: dict = {}
     winds: dict = {}
+    sides: dict = {}  # what the first of two satellites has at their border
+    lines: dict = {}
     # EUMETSAT is mostly waiting: beside the others, which go one by one to
     # keep memory low.
     with ThreadPoolExecutor(1) as pool:
@@ -974,12 +1113,16 @@ def _gather(when: dt.datetime, clouds: np.ndarray, wet: np.ndarray,
                     else _light(name, _WORLD, when, clouds, wet))
                 total[where] += light * w[..., None]
                 weight[where] += w
+                try:
+                    lines.update(_sharpen_border(total, sides, name, where, light, w))
+                except Exception as e:  # then that border is simply mixed
+                    log("border of", name, f"{type(e).__name__}: {e}")
                 report[name] = t
                 log(name, f"{t:%H:%M}Z")
             except Exception as e:  # its area gets the low-orbit picture
                 report[name] = f"{type(e).__name__}: {e}"[:300]
                 log(name, report[name])
-    return total, weight, report, winds
+    return total, weight, report, winds, lines
 
 
 def _past_the_edge(ground: np.ndarray, sea: np.ndarray) -> np.ndarray:
@@ -1090,7 +1233,8 @@ RIM = 0.8                  # degrees over which it blends into the world
 
 
 def _close_up(area, when: dt.datetime, day: np.ndarray, clouds: np.ndarray,
-              wet: np.ndarray, report: dict, winds: dict, log=lambda *a: None):
+              wet: np.ndarray, report: dict, winds: dict, lines: dict,
+              log=lambda *a: None):
     """(the picture or None, "ok" or why there is none). `area` is (west,
     south, east, north, pixels per degree); the rest is what the world
     picture was made with, and the world picture `day` itself."""
@@ -1135,6 +1279,12 @@ def _close_up(area, when: dt.datetime, day: np.ndarray, clouds: np.ndarray,
                                            winds.get(name) or 0.0)
             total[where] += light * w[..., None]
             weight[where] += w
+            down, across = where[0][:, 0], where[1][0]
+            for border, side, some, lon in _at_borders(name, grid.lon[across]):
+                if border in lines:
+                    total[np.ix_(down, across[some])] += _one_eyed(
+                        lines[border], side, grid.lat[down], lon,
+                        light[:, some], w[:, some])
         del cloud, near
         if weight.max() < 0.5:
             out[top:top + grid.h] = coarse
@@ -1164,7 +1314,8 @@ def _only_close_up(area, log) -> None:
         day = np.asarray(im.convert("RGB"))
     picture, said = _close_up(
         area, dt.datetime.fromtimestamp(meta["started"], _UTC), day,
-        _clouds_now(cached=True), _wet(_sea()), report, meta.get("winds", {}), log)
+        _clouds_now(cached=True), _wet(_sea()), report, meta.get("winds", {}),
+        _read_lines(meta["started"]), log)
     if json.loads(META_PATH.read_text())["started"] != meta["started"]:
         return  # a new world picture came in between
     if picture is None:
@@ -1173,6 +1324,28 @@ def _only_close_up(area, log) -> None:
         _save_close_up(picture, area)
     meta["close_up"] = {"area": list(area), "said": said}
     _write_meta(meta)
+
+
+def _save_lines(lines: dict, started: float) -> None:
+    tmp = BORDERS_PATH.with_suffix(".tmp.npz")
+    np.savez(tmp, started=started, **{f"{border}/{k}": v
+                                      for border, line in lines.items()
+                                      for k, v in line.items()})
+    os.replace(tmp, BORDERS_PATH)
+
+
+def _read_lines(started: float) -> dict:
+    lines: dict = {}
+    try:
+        with np.load(BORDERS_PATH) as f:
+            if float(f["started"]) == started:
+                for name in f.files:
+                    border, _, k = name.partition("/")
+                    if k:
+                        lines.setdefault(float(border), {})[k] = f[name]
+    except (OSError, ValueError, KeyError):
+        pass  # then the borders are simply mixed
+    return lines
 
 
 def _write_meta(meta: dict) -> None:
@@ -1194,7 +1367,7 @@ def build(when: dt.datetime | None = None, log=lambda *a: None, area=None):
     log("low-orbit pictures")
     wet = _wet(sea)
     _keep_goes = area is not None and area[4] <= _FINE_FROM
-    total, weight, report, winds = _gather(when, clouds, wet, log)
+    total, weight, report, winds, lines = _gather(when, clouds, wet, log)
     if not any(isinstance(t, dt.datetime) for t in report.values()):
         raise RealViewError(f"no satellite could be read: {report}")
 
@@ -1207,11 +1380,11 @@ def build(when: dt.datetime | None = None, log=lambda *a: None, area=None):
         day[s] = _as_photo(seen * w + fill[s] * (1 - w), mu[s])
     del total, weight, fill, mu
 
-    extra = {"winds": winds}
+    extra = {"winds": winds, "lines": lines}
     if area is not None:
         try:
             extra["close_up"] = _close_up(area, when, day, clouds, wet,
-                                          report, winds, log)
+                                          report, winds, lines, log)
         except Exception as e:  # then the world picture has to do
             extra["close_up"] = None, f"{type(e).__name__}: {e}"[:300]
             log("close-up:", extra["close_up"][1])
@@ -1256,6 +1429,7 @@ def main() -> int:
             _save_close_up(picture, area)
         else:
             CLOSE_UP_PATH.unlink(missing_ok=True)
+        _save_lines(extra["lines"], began)
         times = {n: t.timestamp() for n, t in report.items()
                  if isinstance(t, dt.datetime)}
         problems = {n: t for n, t in report.items() if isinstance(t, str)}
@@ -1286,6 +1460,10 @@ _process: subprocess.Popen | None = None
 _process_started = 0.0
 _retry_at = 0.0
 _last_used: float | None = None
+# remote.py answers other devices now; when one of them last wanted a view.
+serving = False
+_asked = 0.0
+_ASKED_LATELY = 3600
 _info: tuple[int, dict] | None = None
 # What the last wallpaper showed, and the one before: see note_area().
 _areas: list[tuple] = []
@@ -1306,6 +1484,21 @@ def note_used() -> None:
     front) no new pictures are fetched."""
     global _last_used
     _last_used = time.time()
+
+
+def note_asked() -> None:
+    """Another device wants a view (remote.py)."""
+    global _asked
+    _asked = time.time()
+
+
+def _for_remote(last: dict | None) -> bool:
+    """Whether other devices need new pictures, whatever this screen shows:
+    one asked in the last hour, or they are an hour old. Without that the
+    first view in the morning would be last night's."""
+    now = time.time()
+    return serving and (last is None or now - _asked < _ASKED_LATELY
+                        or now - last.get("started", 0) > _ASKED_LATELY)
 
 
 def note_area(when, west: float, south: float, east: float, north: float,
@@ -1409,7 +1602,8 @@ def tick(settings: dict) -> None:
     """Called every now and then: starts a build when one is due. Never
     waits for it."""
     global _process, _retry_at
-    if settings.get("map_set") != MAP_ID:
+    chosen = settings.get("map_set") == MAP_ID
+    if not chosen and not serving:
         stop()
         return
     now = time.time()
@@ -1425,8 +1619,8 @@ def tick(settings: dict) -> None:
             _retry_at = now + _RETRY
     last = info() if ready() else None
     every = max(10, int(settings.get("real_view_minutes", 30))) * 60
-    shown = (_area_shown(settings)[0] if settings.get("real_view_detail")
-             else None)
+    shown = (_area_shown(settings)[0]
+             if chosen and settings.get("real_view_detail") else None)
     if now < _retry_at:
         return
     if last and 0 <= now - last.get("started", 0) < every:
@@ -1436,9 +1630,11 @@ def tick(settings: dict) -> None:
                 (last.get("close_up") or {}).get("area") or (0, 0, 0, 0, 0), shown)):
             _start(_area_to_build(shown, settings), only=True)
         return
-    unused = max(900, 2.5 * float(settings.get("interval_seconds", 300)))
-    if last and _last_used is not None and now - _last_used > unused:
-        return
+    if not _for_remote(last):
+        unused = max(900, 2.5 * float(settings.get("interval_seconds", 300)))
+        if not chosen or (last and _last_used is not None
+                          and now - _last_used > unused):
+            return
     _start(_area_to_build(shown, settings) if shown else None)
 
 

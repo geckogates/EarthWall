@@ -1469,6 +1469,7 @@ DEFAULT_VIEW = {
     # disc, from Mars a dot; narrow the view angle (telephoto) to zoom in.
     "globe_scale_mode": "fit",
     "globe_view_angle_deg": 60.0,
+    "globe_up": 0.0,          # moved up by this share of the picture's height
     "background": (0, 0, 0),
     "show_stars": False,
     "star_density": 1.0,
@@ -1980,6 +1981,9 @@ def _render_map_image(width: int, height: int, cities: list[dict],
                 pan_y = max(-proj.half_h, min(proj.half_h, result[1]))
         else:
             proj = projections_module.ObliqueAspect(proj, center_lat)
+    if proj.id == "globe" and v["globe_up"]:
+        pan_y = (-float(v["globe_up"]) * height
+                 / (min(width, height) / 2.0 * zoom * globe_scale_mult))
 
     # For the plain (unzoomed, untilted) equirectangular wallpaper the
     # composite IS the output, so work directly at the target size

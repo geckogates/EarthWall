@@ -87,6 +87,10 @@ class DataRefresher:
             self._cities = list(cities)
         self._wake_event.set()
 
+    def wake(self) -> None:
+        """Have a look now whether anything is due."""
+        self._wake_event.set()
+
     def snapshot(self) -> dict:
         """Instant, network-free read of the latest fetched data - what
         a render should use instead of calling get_cloud_layer() /

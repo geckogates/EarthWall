@@ -27,6 +27,16 @@ memory, but low cloud came out as flat grey veils; dropped, because Real view sh
 - EUMETSAT's picture gets darker before sunrise and then stops: `dawn` in `_light` fades it out earlier than the others.
 - Subtracting too little or too much of the sun's reflection: the wind (how wide it is) is measured once per satellite on the world
   picture; a close-up must use that number (`winds` in meta.json), or its sea has another tone.
+- **GOES-19 hangs at 75.2 W, but its pictures are drawn for 75.0 W** (`longitude_of_projection_origin` in the files). With 75.2 all it
+  sees landed 20 km too far west, and every mountain and cloud between 111 and 101 W, where it is mixed with GOES-18, showed twice
+  (until 2026-12-26). Checked since by matching small clear pieces of land with VIIRS's ground (which is right to a few hundred
+  metres): all five satellites are within 2-3 km, half a pixel. Do that for any new satellite. `cloudgen._MOSAIC` is about the
+  sun's reflection and needs the real 75.2.
+- **Two satellites have anything high in two places** (seen from opposite sides, up to 30 km apart), so mixing them over a wide border
+  shows it twice even when both are placed right. `_find_line` / `_one_eyed`: broad colours are mixed over the whole border, details
+  come from one satellite at a time. Where the two really disagree (sun just rising for one, sea grey instead of blue) a line showed
+  as a hard edge; `_ALIKE` keeps those places mixed. Look at 16:00 and 19:00Z at 178 W, 106 W and 38 W, 15-20 S and 5 N after a change.
+  A close-up must use the world picture's lines (`borders.npz`), or its border runs elsewhere.
 - City lights are a low quantile of 8 nights, or aurora shows up as lights. Both VIIRS satellites need their own file names.
 - `import earthwall.render` gives the function of that name; use `importlib.import_module`.
 
@@ -74,3 +84,21 @@ Done and tested on Windows in a hidden window: Real view, "Finer detail when zoo
   `compare_epic.py` shows how to build a past moment. `close_up_only.py` needs a world picture of the same hour in its cache.
 - Look at the raw red band (0.5 km) of the area first: if the shadows aren't in there, nothing in the app will show them.
 - If they are there but faint: that is a question of `low`, the 0.03 limit and the tone curve. Judge changes with `compare_epic.py`.
+
+## Could the phone make its own pictures? (measured 2026-12-26, not built)
+
+The Android app fetches finished pictures. Making them on the phone, for its own view only (1440 x 3120, the day side):
+
+| | the world, as the PC does it | the phone's view |
+|---|---|---|
+| Download per picture | 220-290 MB | 96 MB for GOES-18 + GOES-19; Himawari (45) and low orbit (22) on top at this hour |
+| Memory | 3.2 GB | 184 MB (GOES only, in strips of 208 rows) |
+| Processor time on the PC | 70-90 s (240 s with everything else busy) | 10 s (GOES only) |
+
+- Strips solve the memory: `_light()` takes any `_Grid`, as the close-up does. Himawari's and GK-2A's readers still make whole 5500 x 5500
+  arrays and would need the same treatment.
+- `_Remote.BLOCK` of 64 KB instead of 512 KB saves about a third of the download for a small view (more requests).
+- The download is what remains: at one picture every 30 minutes with the wallpaper in sight 5 hours a day, 1-1.5 GB a day.
+- Much lighter, but other colours and a painted night: NOAA's ready-made GeoColor discs (2.4 MB at 1808 px, 15-17 MB at 5424 px per satellite).
+- The app: 0.2 MB now. With Python, numpy, h5py and Pillow inside (Chaquopy) some 40-60 MB (estimate); written in Kotlin with a small
+  HDF5 reader well under 5 MB (estimate). Kept files: about 20 MB at the phone's size (the PC keeps 94 MB).

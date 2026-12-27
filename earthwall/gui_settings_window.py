@@ -3,7 +3,7 @@ The fork's reorganized settings window.
 
 SettingsWindow subclasses upstream's MainWindow and lets it build ALL of
 its widgets first (super()._build_ui()), then re-houses them into a
-5-tab layout:
+6-tab layout:
 
     General        - upstream's General page + fork render scheduling,
                      the Advanced Graphics dialog, and the UI-layout
@@ -18,6 +18,7 @@ its widgets first (super()._build_ui()), then re-houses them into a
                      management (summary + Manage Cities popup hosting
                      upstream's full cities page).
     Display        - upstream's Map View & Display page unchanged.
+    Remote         - views for phones and other devices (remote.py).
 
 Because every upstream widget is created by upstream's own builders and
 merely re-parented, upstream's _load_settings_into_ui /
@@ -46,6 +47,7 @@ from .gui_main_window import MainWindow, WALLPAPER_BASE, PREVIEW_OUTPUT, \
     PREVIEW_DEBOUNCE_MS
 from .gui_map_download import MapDownloadBox
 from .gui_power import DisplayPowerWatcher
+from .gui_remote_tab import RemoteTab
 from .gui_view_tabs import (
     CloudExtrasPanel, HazardExtrasPanel, LocationPanel, MoonPanel,
     NightExtrasPanel, PerformancePanel, ProjectionTab, SkyPanel,
@@ -426,12 +428,18 @@ class SettingsWindow(MainWindow):
         loc_layout.addWidget(cities_box)
         loc_layout.addStretch()
 
-        # ---- Assemble the five tabs -----------------------------------
+        # ---- Remote tab -----------------------------------------------
+        self.remote_tab = RemoteTab(
+            self.data_refresher.wake,
+            lambda: int(self.settings.get("real_view_minutes", 30)))
+
+        # ---- Assemble the tabs ----------------------------------------
         tabs.addTab(self._make_scrollable(general_page), "General")
         tabs.addTab(self._make_scrollable(ml_page), "Maps && Layers")
         tabs.addTab(self._make_scrollable(self.projection_tab), "Projection")
         tabs.addTab(self._make_scrollable(loc_page), "Location")
         tabs.addTab(self._make_scrollable(displays_page), "Display")
+        tabs.addTab(self._make_scrollable(self.remote_tab), "Remote")
 
         # Keep every page and popup within a sane width: wrap long labels
         # and stop combos sizing themselves to their longest item, so no
@@ -814,6 +822,10 @@ class SettingsWindow(MainWindow):
             text = self._cloud_status_text()
             if self._layer_status["clouds"].text() != text:
                 self._layer_status["clouds"].setText(text)
+
+    def shutdown(self) -> None:
+        self.remote_tab.shutdown()
+        super().shutdown()
 
     def refresher_for_renders(self):
         return self._refresher_if_ready()

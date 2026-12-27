@@ -14,3 +14,10 @@ assets/default_night/night.jpg
 # Local AI-agent instruction files - not part of the app
 AGENTS.md
 CLAUDE.md
+
+# Android build output and what is particular to one PC
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/build-here.cmd
